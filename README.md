@@ -168,8 +168,6 @@ Beberapa mekanisme keamanan yang diterapkan:
 
 Backend menggunakan file `.env` untuk menyimpan konfigurasi aplikasi.
 
-Salin `.env.example` menjadi `.env`, kemudian sesuaikan nilainya.
-
 | **Variabel** | **Fungsi** |
 | --- | --- |
 | `PORT` | Port server |
