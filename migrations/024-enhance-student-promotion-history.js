@@ -1,7 +1,6 @@
 module.exports = {
   async up(queryInterface, Sequelize) {
     await queryInterface.sequelize.transaction(async (transaction) => {
-      // 1. Kolom salinan data saat proses (nullable agar baris lama tidak error)
       await queryInterface.addColumn(
         "student_promotions",
         "studentNis",
@@ -45,8 +44,6 @@ module.exports = {
         { transaction },
       );
 
-      // 2. Lengkapi baris riwayat yang sudah ada dari data terkini.
-      //    Hanya mengisi kolom baru; kolom lama tidak disentuh.
       await queryInterface.sequelize.query(
         `UPDATE "student_promotions" AS sp
             SET "studentNis" = s."nis",
@@ -67,9 +64,6 @@ module.exports = {
         { transaction },
       );
 
-      // 3. Keputusan "Tidak Diproses" ikut dicatat sebagai riwayat, tetapi tidak
-      //    boleh mengunci siswa. Unique index hanya berlaku untuk keputusan
-      //    yang benar-benar memproses siswa.
       await queryInterface.sequelize.query(
         'DROP INDEX IF EXISTS "student_promotions_student_year_unique"',
         { transaction },
@@ -81,7 +75,6 @@ module.exports = {
         { transaction },
       );
 
-      // 4. Index untuk filter tahun ajaran & urutan tanggal pada halaman riwayat
       await queryInterface.addIndex(
         "student_promotions",
         ["fromAcademicYear", "createdAt"],
@@ -98,8 +91,6 @@ module.exports = {
         { transaction },
       );
 
-      // Baris "Tidak Diproses" hanya ada karena migrasi ini, dan harus dihapus
-      // agar unique index awal (tanpa pengecualian) bisa dipulihkan.
       await queryInterface.sequelize.query(
         `DELETE FROM "student_promotions" WHERE "action" = 'Tidak Diproses'`,
         { transaction },

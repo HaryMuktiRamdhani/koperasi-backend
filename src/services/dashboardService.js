@@ -10,12 +10,8 @@ async function getDashboardStats() {
     unpaidBills,
     income,
   ] = await Promise.all([
-    // Hanya siswa aktif, sama dengan halaman Siswa.
-    // Alumni (Lulus), Pindah, dan Keluar tidak ikut dihitung.
     Student.count({ where: { status: "Aktif" } }),
 
-    // Hanya barang aktif. Barang Nonaktif dan "Akan Datang"
-    // belum tersedia sehingga tidak ikut dihitung.
     Item.count({ where: { status: "Aktif" } }),
 
     Bill.count(),

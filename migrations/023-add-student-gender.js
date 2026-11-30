@@ -1,8 +1,7 @@
 module.exports = {
   async up(queryInterface, Sequelize) {
     await queryInterface.sequelize.transaction(async (transaction) => {
-      // Nullable dan tanpa default: siswa yang sudah ada tidak diubah sama
-      // sekali, jenis kelaminnya tetap kosong sampai admin melengkapinya.
+
       await queryInterface.addColumn(
         "students",
         "gender",
@@ -13,8 +12,6 @@ module.exports = {
         { transaction },
       );
 
-      // Penjaga di level database: kosong (NULL) boleh, selain itu hanya
-      // Laki-laki atau Perempuan.
       await queryInterface.sequelize.query(
         `ALTER TABLE "students"
            ADD CONSTRAINT "students_gender_valid"

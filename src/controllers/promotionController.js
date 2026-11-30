@@ -13,18 +13,13 @@ const ServiceError = require("../services/ServiceError");
 const LEVELS = ["X", "XI", "XII"];
 const NEXT_LEVEL = { X: "XI", XI: "XII", XII: null };
 const ACTIONS = ["promote", "stay", "skip"];
-// Kelas tujuan boleh berstatus Aktif atau Akan datang (kelas yang disiapkan
-// untuk tahun ajaran berikutnya). Kelas "Akan datang" otomatis menjadi Aktif
-// ketika sudah menerima siswa.
+
 const DESTINATION_STATUSES = ["Aktif", "Akan datang"];
-// Nilai khusus pada pilihan kelas tujuan: kelas tujuan dibuat otomatis
 const AUTO_DESTINATION = "auto";
-// Kelas asal yang sudah kosong setelah proses kenaikan otomatis diarsipkan
 const ARCHIVED_CLASS_STATUS = "Lulus/Arsip";
 const MAX_ITEMS = 5000;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// Kunci advisory lock agar dua proses kenaikan tidak berjalan bersamaan.
 const PROMOTION_LOCK_KEY = 20260303;
 
 const ACTION_LABEL = {
@@ -34,7 +29,7 @@ const ACTION_LABEL = {
   skip: "Tidak Diproses",
 };
 
-/* ------------------------------ Tahun ajaran ----------------------------- */
+
 
 function parseSchoolYear(value) {
   const match =
@@ -50,12 +45,12 @@ function formatSchoolYear(start) {
   return `${start}/${start + 1}`;
 }
 
-// Tahun ajaran dimulai bulan Juli
+
 function defaultSchoolYearStart(now = new Date()) {
   return now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1;
 }
 
-// Membaca periode kelas (mis. 2025/2028 atau 2026/2027)
+
 function parseClassPeriod(cls) {
   const match =
     typeof cls.academicYear === "string"
@@ -65,21 +60,12 @@ function parseClassPeriod(cls) {
   return { start: Number(match[1]), end: Number(match[2]) };
 }
 
-// Periode kelas (mis. 2025/2028 atau 2026/2027) mencakup tahun ajaran tertentu
 function classCoversYear(cls, startYear) {
   const period = parseClassPeriod(cls);
   if (!period) return false;
   return period.start <= startYear && startYear < period.end;
 }
 
-/*
- * Kelas masih relevan sebagai kelas tujuan apabila periodenya belum
- * berakhir sebelum tahun ajaran asal dan belum dimulai setelah tahun
- * ajaran tujuan. Kelas dengan periode yang berbeda dari tahun ajaran
- * tujuan (mis. kelas XII angkatan lama 2024/2027 yang dipakai kembali)
- * tetap boleh dipilih; perbedaannya hanya ditampilkan sebagai peringatan.
- * Kelas dengan format periode lama tetap ditampilkan agar bisa dipilih.
- */
 function classIsRelevant(cls, fromStart, toStart) {
   const period = parseClassPeriod(cls);
   if (!period) return true;
@@ -94,11 +80,6 @@ function classSuffix(name) {
     .toLowerCase();
 }
 
-/*
- * Kelas tujuan otomatis: tingkat berikutnya, nomor rombel yang sama,
- * jurusan yang sama, dan angkatan (periode) yang sama dengan kelas asal.
- * Contoh: "XI MPLB 1" (2025/2028) -> "XII MPLB 1" (2025/2028).
- */
 function buildAutoDestination(cls, nextLevel) {
   const rawSuffix = String(cls.name || "")
     .trim()
@@ -111,35 +92,19 @@ function buildAutoDestination(cls, nextLevel) {
   };
 }
 
-/* ------------------------------- Konteks data ---------------------------- */
 
 function groupJurusanId(cls, jurusanSet) {
   if (cls.jurusanId) return cls.jurusanId;
   return jurusanSet && jurusanSet.size === 1 ? [...jurusanSet][0] : null;
 }
 
-// Mengikuti aturan validateClassJurusan pada studentController
+
 function classAcceptsJurusan(candidate, jurusanId, jurusanSet) {
   if (!jurusanId) return false;
   if (candidate.jurusanId) return candidate.jurusanId === jurusanId;
   return !jurusanSet || jurusanSet.size === 0 || jurusanSet.has(jurusanId);
 }
 
-/**
- * Menentukan kelas tujuan yang disarankan.
- *
- * Prioritas:
- * 1. Kelas dengan periode tepat sama dengan tahun ajaran tujuan.
- * 2. Kelas dengan angkatan (periode) yang sama seperti kelas asal.
- * 3. Kelas tujuan baru yang dibuat otomatis (angkatan sama dengan kelas asal).
- * 4. Kelas yang periodenya mencakup tahun ajaran tujuan.
- * 5. Kelas dengan nomor rombel yang sama apabila hanya ada satu pilihan.
- *
- * Pada tiap prioritas kelas yang sudah ada, jika ada beberapa kelas,
- * dipilih yang nomor rombelnya sama dengan kelas asal apabila unik.
- *
- * Pemilihan kelas tujuan tetap bisa diubah secara manual oleh pengguna.
- */
 function suggestDestination(sourceClass, destinations, toYear, autoDestination) {
   const sourceSuffix = classSuffix(sourceClass.name);
 
@@ -181,7 +146,6 @@ function suggestDestination(sourceClass, destinations, toYear, autoDestination) 
   return sameNumber.length === 1 ? sameNumber[0].id : null;
 }
 
-// Urutan tampilan kelas tujuan: yang paling sesuai berada di paling atas.
 function destinationRank(item, toYear) {
   if (item.academicYear === toYear) return 0;
   if (item.sameCohort) return 1;
@@ -221,7 +185,6 @@ async function loadContext(fromYear, transaction) {
         {
           [Op.or]: [{ fromAcademicYear: fromYear }, { toAcademicYear: toYear }],
         },
-        // Keputusan "Tidak Diproses" hanya riwayat; tidak mengunci siswa
         { action: { [Op.ne]: ACTION_LABEL.skip } },
       ],
     },
@@ -294,8 +257,6 @@ async function loadContext(fromYear, transaction) {
               name: candidate.name,
               academicYear: candidate.academicYear,
 
-              // Hanya digunakan untuk prioritas rekomendasi dan peringatan,
-              // bukan untuk menentukan valid/tidaknya kelas tujuan.
               sameCohort: candidate.academicYear === cls.academicYear,
               coversTargetYear: classCoversYear(candidate, toStart),
             }))
@@ -306,8 +267,6 @@ async function loadContext(fromYear, transaction) {
             )
         : [];
 
-      // Kelas tujuan otomatis hanya ditawarkan apabila jurusan jelas dan
-      // kelas dengan nama + angkatan yang sama belum ada.
       let autoDestination = null;
 
       if (nextLevel && jurusanId) {
@@ -378,9 +337,6 @@ async function loadContext(fromYear, transaction) {
   };
 }
 
-/* ------------------------------ Rencana & preview ------------------------ */
-
-// Salinan data siswa/jurusan saat proses, agar riwayat tetap utuh walau data berubah
 function snapshotFields(context, student) {
   const jurusan = context.jurusanById.get(student.jurusanId);
 
@@ -445,7 +401,6 @@ function buildPlan(context, payload) {
     if (action === "skip") {
       summary.skip += 1;
 
-      // Keputusan "Tidak Diproses" dicatat sebagai riwayat (tanpa mengubah siswa)
       const skipEntry = context.studentIndex.get(studentId);
 
       if (skipEntry && !skipEntry.student.locked) {
@@ -497,7 +452,6 @@ function buildPlan(context, payload) {
       return;
     }
 
-    // action === "promote"
     if (!group.nextLevel) {
       summary.alumni += 1;
 
@@ -584,11 +538,7 @@ function buildPlan(context, payload) {
         );
       }
     } else if (!destination.coversTargetYear) {
-      /*
-       * Perbedaan periode kelas asal dan tujuan bukan alasan untuk menolak
-       * kenaikan (kelas lama sering dipakai kembali oleh angkatan berikutnya).
-       * Pengguna hanya diberi peringatan agar memeriksa kembali pilihannya.
-       */
+    
       const warningKey = `${group.classId}:${destination.id}`;
 
       if (!periodWarnings.has(warningKey)) {
@@ -613,11 +563,6 @@ function buildPlan(context, payload) {
     });
   });
 
-  /*
-   * Peringatan kelas tujuan yang masih berisi siswa aktif lain
-   * (tinggal kelas, tidak diproses, sudah diproses, atau tidak ikut batch).
-   * Hanya informasi; tidak menghalangi proses kenaikan.
-   */
   const usedDestinationIds = [
     ...new Set(
       rows
@@ -706,7 +651,6 @@ function parsePayload(body) {
   return { fromYear, items, destinations };
 }
 
-/* --------------------------------- Handler ------------------------------- */
 
 async function getEligible(req, res) {
   try {
@@ -778,13 +722,11 @@ async function commit(req, res) {
     ];
 
     const result = await sequelize.transaction(async (transaction) => {
-      // Satu antrean untuk semua proses kenaikan (dilepas saat commit/rollback)
       await sequelize.query("SELECT pg_advisory_xact_lock(:key)", {
         replacements: { key: PROMOTION_LOCK_KEY },
         transaction,
       });
 
-      // Kunci baris siswa agar tidak berubah oleh proses lain selama transaksi
       if (studentIds.length) {
         await Student.findAll({
           attributes: ["id"],
@@ -794,7 +736,6 @@ async function commit(req, res) {
         });
       }
 
-      // Validasi ulang di dalam transaksi dengan data terbaru
       const context = await loadContext(fromYear, transaction);
       const plan = buildPlan(context, { items, destinations });
 
@@ -802,7 +743,6 @@ async function commit(req, res) {
 
       const batchId = crypto.randomUUID();
 
-      // 0. Buat kelas tujuan otomatis (atau pakai kelas yang sudah ada)
       const autoClassByGroup = new Map();
       let createdClasses = 0;
 
@@ -849,7 +789,6 @@ async function commit(req, res) {
         row.toClassName = target.name;
       }
 
-      // 1. Pindahkan siswa yang naik kelas (dikelompokkan per kelas tujuan)
       const idsByDestination = new Map();
       const alumniIds = [];
 
@@ -872,7 +811,6 @@ async function commit(req, res) {
         );
       }
 
-      // Kelas tujuan berstatus "Akan datang" menjadi Aktif setelah menerima siswa
       if (idsByDestination.size) {
         await Class.update(
           { status: "Aktif" },
@@ -886,7 +824,6 @@ async function commit(req, res) {
         );
       }
 
-      // 2. Siswa kelas XII ditandai Lulus (calon alumni); kelasnya tidak diubah
       if (alumniIds.length) {
         await Student.update(
           { status: "Lulus" },
@@ -894,7 +831,6 @@ async function commit(req, res) {
         );
       }
 
-      // 2b. Kelas asal yang sudah kosong (semua siswanya naik/lulus) diarsipkan
       const emptiedClassIds = [
         ...new Set(
           plan.rows
@@ -921,8 +857,6 @@ async function commit(req, res) {
         }
       }
 
-      // 3. Simpan riwayat kelas lama sebelum/bersamaan dengan perubahan
-      //    (termasuk keputusan "Tidak Diproses")
       const processedBy = await User.findByPk(req.user.id, {
         attributes: ["name"],
         transaction,

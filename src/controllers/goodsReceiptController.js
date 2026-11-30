@@ -6,7 +6,7 @@ const ServiceError = require("../services/ServiceError");
 const MAX_INT = 2147483647;
 const MAX_TEXT_LENGTH = 150;
 const MAX_NOTES_LENGTH = 500;
-// Kunci advisory lock agar pembuatan nomor transaksi tidak balapan.
+
 const NUMBER_LOCK_KEY = 20260301;
 
 function parseInteger(value, { min }) {
@@ -41,7 +41,7 @@ function validateText(value, label) {
   return null;
 }
 
-// Format: BM-YYYYMMDD-0001 (urutan naik per tanggal barang masuk)
+
 async function buildNextNumber(dateValue, transaction) {
   const prefix = `BM-${dateValue.replace(/-/g, "")}-`;
   const last = await GoodsReceipt.findOne({
@@ -161,7 +161,7 @@ async function create(req, res) {
     }
 
     const created = await sequelize.transaction(async (transaction) => {
-      // Satu antrean untuk pembuatan nomor transaksi (dilepas saat commit)
+
       await sequelize.query("SELECT pg_advisory_xact_lock(:key)", {
         replacements: { key: NUMBER_LOCK_KEY },
         transaction,

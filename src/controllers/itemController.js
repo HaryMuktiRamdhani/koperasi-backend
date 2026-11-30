@@ -100,7 +100,7 @@ async function removeImageFile(imageUrl) {
     "../..",
     imageUrl.replace(/^\/+/, ""),
   );
-  // Hanya hapus file yang memang berada di folder uploads/items
+
   if (!filePath.startsWith(uploadDirectory + path.sep)) return;
   await fs.rm(filePath, { force: true }).catch(() => undefined);
 }

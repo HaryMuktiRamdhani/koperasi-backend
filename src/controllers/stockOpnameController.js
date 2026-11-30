@@ -80,8 +80,6 @@ async function create(req, res) {
       });
     }
 
-    // Stok sistem diambil dari database (bukan dari client) dan dikunci
-    // selama transaksi supaya selisih selalu akurat.
     const created = await sequelize.transaction(async (transaction) => {
       const item = await Item.findByPk(itemId, {
         transaction,

@@ -7,7 +7,7 @@ const MAX_INT = 2147483647;
 const MAX_TEXT_LENGTH = 150;
 const MAX_NOTES_LENGTH = 500;
 const REASONS = ["Penjualan", "Penggunaan", "Peminjaman", "Lainnya"];
-// Kunci advisory lock agar pembuatan nomor transaksi tidak balapan.
+
 const NUMBER_LOCK_KEY = 20260302;
 
 function parseQuantity(value) {
@@ -40,7 +40,7 @@ function validateText(value, label) {
   return null;
 }
 
-// Format: BK-YYYYMMDD-0001 (urutan naik per tanggal barang keluar)
+
 async function buildNextNumber(dateValue, transaction) {
   const prefix = `BK-${dateValue.replace(/-/g, "")}-`;
   const last = await GoodsIssue.findOne({
@@ -152,13 +152,13 @@ async function create(req, res) {
     }
 
     const created = await sequelize.transaction(async (transaction) => {
-      // Satu antrean untuk pembuatan nomor transaksi (dilepas saat commit)
+ 
       await sequelize.query("SELECT pg_advisory_xact_lock(:key)", {
         replacements: { key: NUMBER_LOCK_KEY },
         transaction,
       });
 
-      // Baris barang dikunci agar pengecekan stok tidak balapan
+  
       const item = await Item.findByPk(itemId, {
         transaction,
         lock: transaction.LOCK.UPDATE,

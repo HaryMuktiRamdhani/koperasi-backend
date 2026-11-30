@@ -41,7 +41,7 @@ module.exports = {
         onUpdate: "CASCADE",
         onDelete: "SET NULL",
       },
-      // Salinan nama kelas agar riwayat tetap terbaca walau kelas dihapus
+    
       fromClassName: {
         type: Sequelize.STRING,
         allowNull: false,
@@ -100,7 +100,6 @@ module.exports = {
       },
     });
 
-    // Satu siswa hanya boleh diproses satu kali per tahun ajaran asal
     await queryInterface.addIndex(
       "student_promotions",
       ["studentId", "fromAcademicYear"],

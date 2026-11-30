@@ -29,8 +29,6 @@ function escapeLike(value) {
   return value.replace(/[\\%_]/g, (char) => `\\${char}`);
 }
 
-// "Tidak Diproses" yang kemudian diganti keputusan nyata pada tahun ajaran yang
-// sama tidak ikut dihitung/ditampilkan (tetap ada di timeline siswa).
 const NOT_SUPERSEDED = literal(`NOT (
   "StudentPromotion"."action" = 'Tidak Diproses'
   AND EXISTS (
@@ -65,7 +63,6 @@ function toItem(row) {
   };
 }
 
-// Filter tahun ajaran, tingkat (kelas asal), jurusan, keputusan, dan pencarian
 function buildWhere(filters, { withDecision }) {
   const conditions = [NOT_SUPERSEDED];
   if (filters.academicYear) {
@@ -92,7 +89,6 @@ async function getHistory(req, res) {
   try {
     const query = req.query;
 
-    // Tahun ajaran: tidak dikirim = terbaru, "all" = semua tahun ajaran
     let academicYear = "";
     if (query.academicYear === undefined) {
       const latest = await StudentPromotion.findOne({
@@ -142,7 +138,7 @@ async function getHistory(req, res) {
         offset: (page - 1) * pageSize,
         raw: true,
       }),
-      // Ringkasan mengikuti filter lain, tetapi tidak filter keputusan
+
       StudentPromotion.findAll({
         attributes: ["action", [fn("COUNT", col("id")), "count"]],
         where: buildWhere(filters, { withDecision: false }),

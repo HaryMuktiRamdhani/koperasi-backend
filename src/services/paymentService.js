@@ -109,7 +109,6 @@ async function createPayment({
   }
 
   const createdPayment = await sequelize.transaction(async (transaction) => {
-    // Kunci nomor transaksi barang keluar agar tidak terjadi nomor duplikat.
     await sequelize.query("SELECT pg_advisory_xact_lock(:key)", {
       replacements: {
         key: NUMBER_LOCK_KEY,
@@ -117,7 +116,6 @@ async function createPayment({
       transaction,
     });
 
-    // Kunci tagihan agar pembayaran bersamaan tidak diproses dua kali.
     const bill = await Bill.findByPk(billId, {
       transaction,
       lock: transaction.LOCK.UPDATE,
@@ -144,7 +142,6 @@ async function createPayment({
       throw new ServiceError(400, "Jumlah barang pada tagihan tidak valid");
     }
 
-    // Ambil data siswa dan petugas untuk pencatatan barang keluar.
     const [student, user] = await Promise.all([
       Student.findByPk(bill.studentId, { transaction }),
       User.findByPk(userId, { transaction }),
@@ -158,7 +155,6 @@ async function createPayment({
       throw new ServiceError(404, "Data petugas tidak ditemukan");
     }
 
-    // Kunci barang agar stok tidak berubah saat pembayaran diproses.
     const item = await Item.findByPk(bill.itemId, {
       transaction,
       lock: transaction.LOCK.UPDATE,
@@ -181,7 +177,6 @@ async function createPayment({
       );
     }
 
-    // Buat pembayaran.
     const payment = await Payment.create(
       {
         billId: bill.id,
@@ -194,7 +189,6 @@ async function createPayment({
       { transaction },
     );
 
-    // Catat barang keluar dengan alasan Penjualan.
     const goodsIssue = await GoodsIssue.create(
       {
         transactionNumber: await buildNextNumber(paymentDate, transaction),
@@ -211,7 +205,6 @@ async function createPayment({
       { transaction },
     );
 
-    // Kurangi stok sesuai jumlah barang pada tagihan.
     await item.update(
       {
         stock: stockBefore - quantity,
@@ -219,7 +212,6 @@ async function createPayment({
       { transaction },
     );
 
-    // Ubah status tagihan menjadi lunas.
     await bill.update(
       {
         status: "Lunas",

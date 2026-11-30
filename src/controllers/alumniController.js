@@ -10,8 +10,6 @@ const {
   StudentPromotion,
 } = require("../../models");
 
-// Alumni = siswa berstatus "Lulus". Status ini hanya diberikan oleh fitur
-// Kenaikan Siswa (kelas XII -> Calon Alumni), lihat studentController.
 const ALUMNI_STATUS = "Lulus";
 const ALUMNI_ACTION = "Calon Alumni";
 const UUID_PATTERN =
@@ -20,9 +18,6 @@ const DEFAULT_PAGE_SIZE = 10;
 const MAX_PAGE_SIZE = 100;
 const MAX_TRANSACTION_ROWS = 200;
 
-// Dasar daftar alumni. Tahun kelulusan = tahun akhir tahun ajaran saat siswa
-// diproses menjadi Calon Alumni; jika tidak ada catatan kenaikan (data lama),
-// dipakai tahun akhir periode kelas terakhir.
 const ALUMNI_CTE = `
 WITH alumni AS (
   SELECT s."id", s."nis", s."name", s."gender", s."generation", s."jurusanId",
@@ -128,7 +123,6 @@ function buildFilter(filters) {
   };
 }
 
-// Pencarian, filter, dan pagination seluruhnya diproses di database
 async function getAll(req, res) {
   try {
     const query = req.query;
@@ -184,7 +178,7 @@ async function getAll(req, res) {
           { limit: pageSize, offset: (page - 1) * pageSize },
         ),
         run(`${ALUMNI_CTE} SELECT COUNT(*)::int AS total FROM alumni ${where}`),
-        // Ringkasan seluruh alumni (tidak dipengaruhi filter)
+
         sequelize.query(
           `${ALUMNI_CTE}
            SELECT COUNT(*)::int AS total,
@@ -250,7 +244,6 @@ async function getById(req, res) {
       return res.status(400).json({ message: "ID alumni tidak valid." });
     }
 
-    // Hanya siswa berstatus alumni yang dapat dibuka di sini
     const student = await Student.findOne({
       where: { id: req.params.id, status: ALUMNI_STATUS },
       include: [

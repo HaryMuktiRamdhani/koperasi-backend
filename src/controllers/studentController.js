@@ -2,7 +2,7 @@ const Student = require("../../models/Student");
 const { Class, Jurusan } = require("../../models");
 
 const STUDENT_STATUSES = ["Aktif", "Lulus", "Pindah", "Keluar"];
-// Status "Lulus" (alumni) hanya boleh diberikan oleh fitur Kenaikan Siswa
+
 const ALUMNI_STATUS = "Lulus";
 const ALUMNI_STATUS_MESSAGE =
   "Status Lulus (alumni) hanya dapat diberikan melalui fitur Kenaikan Siswa kelas XII.";
@@ -50,7 +50,7 @@ async function validateClassJurusan(classId, jurusanId) {
 
 async function getAll(req, res) {
   try {
-    // ?status=Aktif -> hanya siswa dengan status tersebut (tanpa parameter: semua)
+
     const where = {};
     if (req.query.status !== undefined && req.query.status !== "") {
       if (!STUDENT_STATUSES.includes(req.query.status)) {
@@ -193,8 +193,6 @@ async function update(req, res) {
       });
     }
 
-    // Jenis kelamin boleh tetap kosong pada siswa lama. Nilai kosong berarti
-    // "tidak diubah"; nilai yang diisi harus Laki-laki atau Perempuan.
     const updates = { ...req.body };
     if (Object.prototype.hasOwnProperty.call(updates, "gender")) {
       const submittedGender =
@@ -226,7 +224,6 @@ async function update(req, res) {
       if (!STUDENT_STATUSES.includes(submittedStatus)) {
         return res.status(400).json({ message: "Status siswa tidak valid." });
       }
-      // Siswa hanya menjadi alumni lewat Kenaikan Siswa, bukan edit manual
       if (submittedStatus === ALUMNI_STATUS && data.status !== ALUMNI_STATUS) {
         return res.status(400).json({ message: ALUMNI_STATUS_MESSAGE });
       }
