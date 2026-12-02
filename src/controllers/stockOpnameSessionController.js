@@ -270,6 +270,237 @@ async function getSessions(req, res) {
   }
 }
 
+async function getStaffSummary(req, res) {
+  try {
+    if (req.user.role !== "staff") {
+      throw new ServiceError(403, "Ringkasan ini hanya tersedia untuk staff.");
+    }
+
+    const [participantRows, assignmentRows] = await Promise.all([
+      StockOpnameParticipant.findAll({
+        attributes: ["sessionId"],
+        where: {
+          userId: req.user.id,
+          status: { [Op.in]: ["active", "completed"] },
+        },
+        include: [
+          {
+            model: StockOpnameSession,
+            attributes: [],
+            where: { status: { [Op.ne]: "cancelled" } },
+            required: true,
+          },
+        ],
+        raw: true,
+      }),
+      StockOpnameItem.findAll({
+        attributes: [
+          "sessionId",
+          [
+            sequelize.fn("COUNT", sequelize.col("StockOpnameItem.id")),
+            "assignedCount",
+          ],
+          [
+            sequelize.fn(
+              "SUM",
+              sequelize.literal(
+                `CASE WHEN "StockOpnameItem"."countStatus" = 'counted' THEN 1 ELSE 0 END`,
+              ),
+            ),
+            "countedCount",
+          ],
+        ],
+        where: { assignedUserId: req.user.id },
+        include: [
+          {
+            model: StockOpnameSession,
+            attributes: [],
+            where: { status: { [Op.ne]: "cancelled" } },
+            required: true,
+          },
+        ],
+        group: ["StockOpnameItem.sessionId"],
+        raw: true,
+      }),
+    ]);
+
+    const sessionIds = new Set(
+      participantRows.map((participant) => participant.sessionId),
+    );
+    let assigned = 0;
+    let counted = 0;
+    assignmentRows.forEach((row) => {
+      sessionIds.add(row.sessionId);
+      assigned += Number(row.assignedCount) || 0;
+      counted += Number(row.countedCount) || 0;
+    });
+
+    return res.json({
+      sessions: sessionIds.size,
+      assigned,
+      counted,
+      pending: Math.max(assigned - counted, 0),
+    });
+  } catch (error) {
+    return handleError(res, error, "Gagal mengambil ringkasan tugas staff.");
+  }
+}
+
+async function getFinalizedHistory(req, res) {
+  try {
+    if (req.user.role !== "admin") {
+      throw new ServiceError(403, "Riwayat hasil hanya dapat dilihat admin.");
+    }
+
+    const limitValue = req.query.limit === undefined ? "25" : req.query.limit;
+    const offsetValue =
+      req.query.offset === undefined ? "0" : req.query.offset;
+    if (
+      typeof limitValue !== "string" ||
+      !/^\d+$/.test(limitValue) ||
+      Number(limitValue) < 1 ||
+      Number(limitValue) > 100 ||
+      typeof offsetValue !== "string" ||
+      !/^\d+$/.test(offsetValue) ||
+      !Number.isSafeInteger(Number(offsetValue))
+    ) {
+      throw new ServiceError(400, "Parameter halaman riwayat tidak valid.");
+    }
+
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
+    if (search.length > 100) {
+      throw new ServiceError(400, "Pencarian maksimal 100 karakter.");
+    }
+    const fromDate =
+      req.query.fromDate === undefined ? null : parseDate(req.query.fromDate);
+    const toDate =
+      req.query.toDate === undefined ? null : parseDate(req.query.toDate);
+    if (
+      (req.query.fromDate !== undefined && !fromDate) ||
+      (req.query.toDate !== undefined && !toDate) ||
+      (fromDate && toDate && fromDate > toDate)
+    ) {
+      throw new ServiceError(400, "Rentang tanggal riwayat tidak valid.");
+    }
+
+    const countedByUserId =
+      req.query.staffId === undefined ? null : req.query.staffId;
+    if (countedByUserId !== null && !isUuid(countedByUserId)) {
+      throw new ServiceError(400, "ID petugas tidak valid.");
+    }
+
+    const varianceFilter =
+      req.query.variance === undefined ? "all" : req.query.variance;
+    if (!["all", "variance", "no_variance"].includes(varianceFilter)) {
+      throw new ServiceError(400, "Filter selisih tidak valid.");
+    }
+
+    const sessionWhere = { status: "completed" };
+    if (fromDate || toDate) {
+      sessionWhere.opnameDate = {};
+      if (fromDate) sessionWhere.opnameDate[Op.gte] = fromDate;
+      if (toDate) sessionWhere.opnameDate[Op.lte] = toDate;
+    }
+
+    const sessionItemWhere = { countStatus: "counted" };
+    if (countedByUserId) sessionItemWhere.countedByUserId = countedByUserId;
+    if (varianceFilter === "variance") {
+      sessionItemWhere.difference = { [Op.ne]: 0 };
+    } else if (varianceFilter === "no_variance") {
+      sessionItemWhere.difference = 0;
+    }
+
+    const where = { eventType: "stock_adjusted" };
+    if (search) {
+      where[Op.or] = [
+        { "$item.name$": { [Op.iLike]: `%${search}%` } },
+        sequelize.where(
+          sequelize.literal(
+            `"StockOpnameAuditEvent"."newData"->>'itemName'`,
+          ),
+          { [Op.iLike]: `%${search}%` },
+        ),
+        {
+          "$StockOpnameSession.sessionNumber$": {
+            [Op.iLike]: `%${search}%`,
+          },
+        },
+        { "$StockOpnameSession.title$": { [Op.iLike]: `%${search}%` } },
+      ];
+    }
+
+    const result = await StockOpnameAuditEvent.findAndCountAll({
+      where,
+      include: [
+        {
+          model: StockOpnameSession,
+          where: sessionWhere,
+          attributes: ["id", "sessionNumber", "title", "opnameDate", "finalizedAt"],
+          required: true,
+          include: [
+            {
+              model: User,
+              as: "finalizer",
+              attributes: ["id", "name", "role"],
+            },
+          ],
+        },
+        {
+          model: Item,
+          as: "item",
+          attributes: ["id", "name"],
+        },
+        {
+          model: StockOpnameItem,
+          as: "sessionItem",
+          where: sessionItemWhere,
+          attributes: [
+            "id",
+            "systemStockAtCount",
+            "physicalStock",
+            "difference",
+            "countedByUserId",
+            "countedAt",
+            "varianceReason",
+            "notes",
+          ],
+          required: true,
+          include: [
+            {
+              model: User,
+              as: "counter",
+              attributes: ["id", "name", "role"],
+            },
+          ],
+        },
+        {
+          model: User,
+          as: "actor",
+          attributes: ["id", "name", "role"],
+        },
+      ],
+      order: [
+        ["createdAt", "DESC"],
+        ["id", "DESC"],
+      ],
+      limit: Number(limitValue),
+      offset: Number(offsetValue),
+      distinct: true,
+      col: "id",
+    });
+
+    return res.json({
+      data: result.rows,
+      total: result.count,
+      limit: Number(limitValue),
+      offset: Number(offsetValue),
+    });
+  } catch (error) {
+    return handleError(res, error, "Gagal mengambil riwayat hasil Stock Opname.");
+  }
+}
+
 async function createSession(req, res) {
   try {
     const title =
@@ -433,7 +664,7 @@ async function getAuditEvents(req, res) {
           {
             model: User,
             as: "actor",
-            attributes: ["id", "name"],
+            attributes: ["id", "name", "role"],
           },
           {
             model: Item,
@@ -1216,6 +1447,7 @@ async function finalizeSession(req, res) {
             systemStockAtCount: Number(sessionItem.systemStockAtCount),
             physicalStock: Number(sessionItem.physicalStock),
             movementDelta,
+            itemName: item.name,
           },
           transaction,
         });
@@ -1308,6 +1540,8 @@ async function cancelSession(req, res) {
 
 module.exports = {
   getSessions,
+  getStaffSummary,
+  getFinalizedHistory,
   createSession,
   getSession,
   getAuditEvents,

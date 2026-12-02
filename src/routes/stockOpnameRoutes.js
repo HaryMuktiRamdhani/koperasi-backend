@@ -9,6 +9,8 @@ const router = express.Router();
 router.get("/", getAll);
 router.post("/", requireRole("admin"), create);
 router.get("/sessions", sessionController.getSessions);
+router.get("/sessions/staff-summary", sessionController.getStaffSummary);
+router.get("/history", sessionController.getFinalizedHistory);
 router.post(
   "/sessions",
   requireRole("admin"),

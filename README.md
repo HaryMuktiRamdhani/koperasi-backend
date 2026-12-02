@@ -239,15 +239,28 @@ npm start
 
 Backend menggunakan Sequelize CLI untuk mengelola struktur database melalui migration dan seeder.
 
-Migration dari `001` sampai `028` diterapkan dengan perintah `db:migrate` di
+Migration dari `001` sampai `029` diterapkan dengan perintah `db:migrate` di
 atas; migration yang sudah diterapkan tidak dijalankan ulang dan tidak mereset
 data. Periksa status dengan `npx sequelize-cli db:migrate:status`.
 
 Seeder admin awal tersedia pada folder `seeders`. Sebelum menjalankannya pada
 database kosong, atur `INITIAL_ADMIN_EMAIL` dan `INITIAL_ADMIN_PASSWORD` di
 `.env`; seeder menolak password kosong atau kurang dari 12 karakter dan tidak
-menyimpan password default di source code. Jalankan `npx sequelize-cli
-db:seed:all` hanya sekali untuk database yang memerlukan admin awal.
+menyimpan password default di source code. Jalankan `npx sequelize-cli db:seed:all`
+hanya sekali untuk database yang memerlukan admin awal.
+
+### Endpoint Stock Opname
+
+- `GET /api/stock-opname/sessions/staff-summary` — khusus staff; menghitung
+  sesi partisipasi, penugasan, hasil tersimpan, dan tugas tertunda dari database.
+  Sesi yang dibatalkan tidak dihitung, sedangkan hasil sesi final tetap masuk.
+- `GET /api/stock-opname/history` — khusus admin; daftar hasil final dari event
+  rekonsiliasi, dengan `limit`, `offset`, `search`, `fromDate`, `toDate`,
+  `staffId`, dan `variance` (`all`, `variance`, `no_variance`). Tanggal filter
+  menggunakan tanggal pelaksanaan sesi.
+
+Riwayat hasil membaca snapshot pada event finalisasi, bukan saldo barang saat
+ini. Endpoint riwayat legacy tetap tersedia dan ditampilkan terpisah di UI.
 
 ## Struktur Folder
 
