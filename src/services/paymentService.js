@@ -7,6 +7,7 @@ const Bill = require("../../models/Bill");
 const User = require("../../models/User");
 const { Student, Item, Class, Jurusan, GoodsIssue } = require("../../models");
 const ServiceError = require("./ServiceError");
+const { recordStockMovement } = require("./stockMovementService");
 
 const NUMBER_LOCK_KEY = 20260302;
 
@@ -205,12 +206,14 @@ async function createPayment({
       { transaction },
     );
 
-    await item.update(
-      {
-        stock: stockBefore - quantity,
-      },
-      { transaction },
-    );
+    await recordStockMovement({
+      item,
+      quantityDelta: -quantity,
+      sourceType: "goods_issue",
+      sourceId: goodsIssue.id,
+      userId,
+      transaction,
+    });
 
     await bill.update(
       {

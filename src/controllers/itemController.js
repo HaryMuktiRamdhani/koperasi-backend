@@ -2,6 +2,9 @@ const fs = require("fs/promises");
 const path = require("path");
 const crypto = require("crypto");
 const Item = require("../../models/Item");
+const sequelize = require("../config/database");
+const ServiceError = require("../services/ServiceError");
+const { recordStockMovement } = require("../services/stockMovementService");
 
 const ITEM_STATUSES = ["Aktif", "Nonaktif", "Akan Datang"];
 const MAX_NAME_LENGTH = 150;
@@ -186,60 +189,79 @@ async function create(req, res) {
 
 async function update(req, res) {
   let newImage = null;
+  let previousImageUrl = null;
 
   try {
-    const data = await Item.findByPk(req.params.id);
-
-    if (!data) {
-      return res.status(404).json({
-        message: "Barang tidak ditemukan",
+    const data = await sequelize.transaction(async (transaction) => {
+      const item = await Item.findByPk(req.params.id, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
       });
-    }
 
-    const nextName = req.body.name === undefined ? data.name : req.body.name;
-    const nameError = validateName(nextName);
-    if (nameError) return res.status(400).json({ message: nameError });
+      if (!item) throw new ServiceError(404, "Barang tidak ditemukan");
 
-    const nextPrice =
-      req.body.price === undefined ? data.price : parsePrice(req.body.price);
-    if (nextPrice === null) {
-      return res.status(400).json({
-        message: "Harga harus berupa angka bulat 0 atau lebih.",
+      const nextName = req.body.name === undefined ? item.name : req.body.name;
+      const nameError = validateName(nextName);
+      if (nameError) throw new ServiceError(400, nameError);
+
+      const nextPrice =
+        req.body.price === undefined ? item.price : parsePrice(req.body.price);
+      if (nextPrice === null) {
+        throw new ServiceError(
+          400,
+          "Harga harus berupa angka bulat 0 atau lebih.",
+        );
+      }
+
+      const nextStock =
+        req.body.stock === undefined ? item.stock : parseStock(req.body.stock);
+      if (nextStock === null) {
+        throw new ServiceError(
+          400,
+          "Stok harus berupa angka bulat 0 atau lebih.",
+        );
+      }
+
+      const nextStatus =
+        req.body.status === undefined
+          ? item.status || "Aktif"
+          : req.body.status;
+      const statusError = validateStatus(nextStatus);
+      if (statusError) throw new ServiceError(400, statusError);
+
+      previousImageUrl = item.imageUrl || null;
+      let nextImageUrl = previousImageUrl;
+
+      if (req.body.imageData === null) {
+        nextImageUrl = null;
+      } else if (typeof req.body.imageData === "string") {
+        newImage = await saveImage(req.body.imageData);
+        nextImageUrl = newImage.imageUrl;
+      }
+
+      const previousStock = Number(item.stock);
+      await item.update(
+        {
+          name: nextName.trim(),
+          price: nextPrice,
+          status: nextStatus,
+          imageUrl: nextImageUrl,
+        },
+        { transaction },
+      );
+
+      await recordStockMovement({
+        item,
+        quantityDelta: nextStock - previousStock,
+        sourceType: "manual_adjustment",
+        userId: req.user.id,
+        transaction,
       });
-    }
 
-    const nextStock =
-      req.body.stock === undefined ? data.stock : parseStock(req.body.stock);
-    if (nextStock === null) {
-      return res.status(400).json({
-        message: "Stok harus berupa angka bulat 0 atau lebih.",
-      });
-    }
-
-    const nextStatus =
-      req.body.status === undefined ? data.status || "Aktif" : req.body.status;
-    const statusError = validateStatus(nextStatus);
-    if (statusError) return res.status(400).json({ message: statusError });
-
-    const previousImageUrl = data.imageUrl || null;
-    let nextImageUrl = previousImageUrl;
-
-    if (req.body.imageData === null) {
-      nextImageUrl = null;
-    } else if (typeof req.body.imageData === "string") {
-      newImage = await saveImage(req.body.imageData);
-      nextImageUrl = newImage.imageUrl;
-    }
-
-    await data.update({
-      name: nextName.trim(),
-      price: nextPrice,
-      status: nextStatus,
-      stock: nextStock,
-      imageUrl: nextImageUrl,
+      return item;
     });
 
-    if (previousImageUrl && previousImageUrl !== nextImageUrl) {
+    if (previousImageUrl && previousImageUrl !== data.imageUrl) {
       await removeImageFile(previousImageUrl);
     }
 
@@ -249,6 +271,10 @@ async function update(req, res) {
     });
   } catch (error) {
     if (newImage) await removeImageFile(newImage.imageUrl);
+
+    if (error instanceof ServiceError) {
+      return res.status(error.status).json({ message: error.message });
+    }
 
     if (error instanceof ImageError) {
       return res.status(400).json({ message: error.message });
@@ -283,7 +309,7 @@ async function remove(req, res) {
     if (error.name === "SequelizeForeignKeyConstraintError") {
       return res.status(409).json({
         message:
-          "Barang tidak bisa dihapus karena sudah dipakai pada tagihan. Ubah statusnya menjadi Nonaktif saja.",
+          "Barang tidak bisa dihapus karena memiliki riwayat transaksi atau Stock Opname. Ubah statusnya menjadi Nonaktif saja.",
       });
     }
 

@@ -39,6 +39,12 @@ const Item = sequelize.define(
       allowNull: false,
       defaultValue: 0,
     },
+
+    stockVersion: {
+      type: DataTypes.INTEGER,
+      allowNull: false,
+      defaultValue: 0,
+    },
   },
   {
     tableName: "items",

@@ -1,0 +1,1322 @@
+const { Op } = require("sequelize");
+const sequelize = require("../config/database");
+const {
+  Item,
+  User,
+  StockMovement,
+  StockOpnameSession,
+  StockOpnameItem,
+  StockOpnameParticipant,
+  StockOpnameAuditEvent,
+} = require("../../models");
+const ServiceError = require("../services/ServiceError");
+const { recordStockMovement } = require("../services/stockMovementService");
+
+const MAX_STOCK = 2147483647;
+const MAX_TITLE_LENGTH = 150;
+const MAX_REASON_LENGTH = 150;
+const MAX_NOTES_LENGTH = 1000;
+const SESSION_NUMBER_LOCK_KEY = 2026120201;
+const EDITABLE_STATUSES = ["draft", "in_progress", "revision_required"];
+
+function isUuid(value) {
+  return (
+    typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      value,
+    )
+  );
+}
+
+function parseStock(value) {
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  if (typeof value === "string" && value.trim() === "") return null;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 0 || number > MAX_STOCK) {
+    return null;
+  }
+  return number;
+}
+
+function parseDate(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return null;
+  }
+  const parsed = new Date(`${value}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toISOString().slice(0, 10) === value ? value : null;
+}
+
+function parseText(value, maxLength, label) {
+  if (typeof value !== "string") {
+    throw new ServiceError(400, `${label} tidak valid.`);
+  }
+  const cleanValue = value.trim();
+  if (cleanValue.length > maxLength) {
+    throw new ServiceError(
+      400,
+      `${label} maksimal ${maxLength} karakter.`,
+    );
+  }
+  return cleanValue || null;
+}
+
+function validateSessionId(sessionId) {
+  if (!isUuid(sessionId)) {
+    throw new ServiceError(400, "ID sesi Stock Opname tidak valid.");
+  }
+}
+
+function handleError(res, error, message) {
+  if (error instanceof ServiceError) {
+    return res.status(error.status).json({ message: error.message });
+  }
+  console.error(error);
+  return res.status(500).json({ message });
+}
+
+async function recordAuditEvent({
+  sessionId,
+  stockOpnameItemId = null,
+  itemId = null,
+  actorUserId,
+  eventType,
+  previousData = null,
+  newData = null,
+  transaction,
+}) {
+  return StockOpnameAuditEvent.create(
+    {
+      sessionId,
+      stockOpnameItemId,
+      itemId,
+      actorUserId,
+      eventType,
+      previousData,
+      newData,
+    },
+    { transaction },
+  );
+}
+
+function getCountSnapshot(sessionItem) {
+  return {
+    countStatus: sessionItem.countStatus,
+    systemStockAtCount:
+      sessionItem.systemStockAtCount === null
+        ? null
+        : Number(sessionItem.systemStockAtCount),
+    physicalStock:
+      sessionItem.physicalStock === null
+        ? null
+        : Number(sessionItem.physicalStock),
+    difference:
+      sessionItem.difference === null ? null : Number(sessionItem.difference),
+    stockVersionAtCount:
+      sessionItem.stockVersionAtCount === null
+        ? null
+        : Number(sessionItem.stockVersionAtCount),
+    countedByUserId: sessionItem.countedByUserId,
+    countedAt: sessionItem.countedAt,
+    varianceReason: sessionItem.varianceReason,
+    notes: sessionItem.notes,
+  };
+}
+
+function buildSessionInclude(staffId = null) {
+  return [
+    {
+      model: StockOpnameItem,
+      as: "items",
+      ...(staffId ? { where: { assignedUserId: staffId }, required: false } : {}),
+      include: [
+        {
+          model: Item,
+          as: "item",
+          attributes: ["id", "name", "imageUrl", "stock"],
+        },
+        {
+          model: User,
+          as: "assignedStaff",
+          attributes: ["id", "name", "role"],
+        },
+        {
+          model: User,
+          as: "counter",
+          attributes: ["id", "name", "role"],
+        },
+        {
+          model: User,
+          as: "assignmentActor",
+          attributes: ["id", "name", "role"],
+        },
+      ],
+    },
+    {
+      model: StockOpnameParticipant,
+      as: "participants",
+      ...(staffId
+        ? {
+            where: {
+              userId: staffId,
+              status: { [Op.in]: ["active", "completed"] },
+            },
+            required: false,
+          }
+        : {}),
+      include: [
+        {
+          model: User,
+          as: "user",
+          attributes: ["id", "name", "role"],
+        },
+      ],
+    },
+    {
+      model: User,
+      as: "creator",
+      attributes: ["id", "name"],
+    },
+    {
+      model: User,
+      as: "finalizer",
+      attributes: ["id", "name"],
+    },
+    {
+      model: User,
+      as: "starter",
+      attributes: ["id", "name"],
+    },
+    {
+      model: User,
+      as: "submitter",
+      attributes: ["id", "name"],
+    },
+    {
+      model: User,
+      as: "reviewer",
+      attributes: ["id", "name"],
+    },
+  ];
+}
+
+async function buildNextSessionNumber(dateValue, transaction) {
+  const prefix = `SO-${dateValue.replace(/-/g, "")}-`;
+  const last = await StockOpnameSession.findOne({
+    where: { sessionNumber: { [Op.like]: `${prefix}%` } },
+    order: [
+      [sequelize.fn("LENGTH", sequelize.col("sessionNumber")), "DESC"],
+      ["sessionNumber", "DESC"],
+    ],
+    transaction,
+  });
+  const lastSequence = last
+    ? Number(last.sessionNumber.slice(prefix.length))
+    : 0;
+  return `${prefix}${String(lastSequence + 1).padStart(4, "0")}`;
+}
+
+async function requireSessionAccess(sessionId, user, transaction) {
+  validateSessionId(sessionId);
+  const session = await StockOpnameSession.findByPk(sessionId, {
+    transaction,
+    ...(transaction ? { lock: transaction.LOCK.UPDATE } : {}),
+  });
+  if (!session) throw new ServiceError(404, "Sesi Stock Opname tidak ditemukan.");
+  if (user.role === "admin") return session;
+
+  const participant = await StockOpnameParticipant.findOne({
+    where: {
+      sessionId,
+      userId: user.id,
+      status: { [Op.in]: ["active", "completed"] },
+    },
+    transaction,
+  });
+  if (!participant) {
+    throw new ServiceError(403, "Anda tidak memiliki tugas pada sesi ini.");
+  }
+  return session;
+}
+
+async function getSessions(req, res) {
+  try {
+    let sessionIds;
+    if (req.user.role !== "admin") {
+      const participantRows = await StockOpnameParticipant.findAll({
+        where: {
+          userId: req.user.id,
+          status: { [Op.in]: ["active", "completed"] },
+        },
+        attributes: ["sessionId"],
+      });
+      sessionIds = [...new Set(participantRows.map((row) => row.sessionId))];
+      if (!sessionIds.length) return res.json([]);
+    }
+
+    const data = await StockOpnameSession.findAll({
+      ...(sessionIds ? { where: { id: { [Op.in]: sessionIds } } } : {}),
+      include: buildSessionInclude(
+        req.user.role === "admin" ? null : req.user.id,
+      ),
+      order: [
+        ["opnameDate", "DESC"],
+        ["createdAt", "DESC"],
+      ],
+    });
+    return res.json(data);
+  } catch (error) {
+    return handleError(res, error, "Gagal mengambil sesi Stock Opname.");
+  }
+}
+
+async function createSession(req, res) {
+  try {
+    const title =
+      typeof req.body.title === "string" ? req.body.title.trim() : "";
+    if (!title) throw new ServiceError(400, "Nama sesi wajib diisi.");
+    if (title.length > MAX_TITLE_LENGTH) {
+      throw new ServiceError(
+        400,
+        `Nama sesi maksimal ${MAX_TITLE_LENGTH} karakter.`,
+      );
+    }
+
+    const dateValue = parseDate(req.body.opnameDate);
+    if (!dateValue) throw new ServiceError(400, "Tanggal sesi tidak valid.");
+    const scopeType = req.body.scopeType;
+    if (scopeType !== "all" && scopeType !== "selected") {
+      throw new ServiceError(400, "Cakupan barang tidak valid.");
+    }
+
+    const itemIds = req.body.itemIds;
+    if (
+      scopeType === "selected" &&
+      (!Array.isArray(itemIds) || itemIds.length === 0)
+    ) {
+      throw new ServiceError(400, "Pilih minimal satu barang.");
+    }
+    if (
+      scopeType === "selected" &&
+      (itemIds.some((id) => !isUuid(id)) ||
+        new Set(itemIds).size !== itemIds.length)
+    ) {
+      throw new ServiceError(400, "Daftar barang tidak valid.");
+    }
+    const notes = parseText(req.body.notes || "", MAX_NOTES_LENGTH, "Catatan");
+
+    const created = await sequelize.transaction(async (transaction) => {
+      await sequelize.query("SELECT pg_advisory_xact_lock(:key)", {
+        replacements: { key: SESSION_NUMBER_LOCK_KEY },
+        transaction,
+      });
+
+      const items = await Item.findAll({
+        where: {
+          status: "Aktif",
+          ...(scopeType === "selected" ? { id: { [Op.in]: itemIds } } : {}),
+        },
+        order: [["id", "ASC"]],
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (scopeType === "selected" && items.length !== itemIds.length) {
+        throw new ServiceError(
+          400,
+          "Sebagian barang tidak ditemukan atau sudah tidak aktif.",
+        );
+      }
+      if (items.length === 0) {
+        throw new ServiceError(400, "Tidak ada barang aktif dalam cakupan sesi.");
+      }
+
+      const session = await StockOpnameSession.create(
+        {
+          sessionNumber: await buildNextSessionNumber(dateValue, transaction),
+          title,
+          opnameDate: dateValue,
+          scopeType,
+          status: "draft",
+          notes,
+          createdBy: req.user.id,
+        },
+        { transaction },
+      );
+
+      await StockOpnameItem.bulkCreate(
+        items.map((item) => ({
+          sessionId: session.id,
+          itemId: item.id,
+          systemStock: Number(item.stock),
+          countStatus: "pending",
+        })),
+        { transaction },
+      );
+      await recordAuditEvent({
+        sessionId: session.id,
+        actorUserId: req.user.id,
+        eventType: "session_created",
+        newData: {
+          sessionNumber: session.sessionNumber,
+          title: session.title,
+          opnameDate: session.opnameDate,
+          scopeType: session.scopeType,
+          notes: session.notes,
+          itemCount: items.length,
+        },
+        transaction,
+      });
+      return session;
+    });
+
+    const data = await StockOpnameSession.findByPk(created.id, {
+      include: buildSessionInclude(),
+    });
+    return res.status(201).json({
+      message: "Sesi Stock Opname berhasil dibuat.",
+      data,
+    });
+  } catch (error) {
+    return handleError(res, error, "Gagal membuat sesi Stock Opname.");
+  }
+}
+
+async function getSession(req, res) {
+  try {
+    const session = await requireSessionAccess(
+      req.params.sessionId,
+      req.user,
+    );
+    const data = await StockOpnameSession.findByPk(session.id, {
+      include: buildSessionInclude(
+        req.user.role === "admin" ? null : req.user.id,
+      ),
+    });
+    return res.json(data);
+  } catch (error) {
+    return handleError(res, error, "Gagal mengambil detail sesi.");
+  }
+}
+
+async function getAuditEvents(req, res) {
+  try {
+    const session = await requireSessionAccess(
+      req.params.sessionId,
+      req.user,
+    );
+    if (req.user.role !== "admin") {
+      throw new ServiceError(403, "Riwayat aktivitas hanya dapat dilihat admin.");
+    }
+
+    const limitValue = req.query.limit === undefined ? "100" : req.query.limit;
+    const offsetValue =
+      req.query.offset === undefined ? "0" : req.query.offset;
+    if (
+      typeof limitValue !== "string" ||
+      !/^\d+$/.test(limitValue) ||
+      Number(limitValue) < 1 ||
+      Number(limitValue) > 200 ||
+      typeof offsetValue !== "string" ||
+      !/^\d+$/.test(offsetValue) ||
+      !Number.isSafeInteger(Number(offsetValue))
+    ) {
+      throw new ServiceError(400, "Parameter halaman riwayat tidak valid.");
+    }
+    const limit = Number(limitValue);
+    const offset = Number(offsetValue);
+    const where = { sessionId: session.id };
+    const [total, data] = await Promise.all([
+      StockOpnameAuditEvent.count({ where }),
+      StockOpnameAuditEvent.findAll({
+        where,
+        include: [
+          {
+            model: User,
+            as: "actor",
+            attributes: ["id", "name"],
+          },
+          {
+            model: Item,
+            as: "item",
+            attributes: ["id", "name"],
+          },
+        ],
+        order: [
+          ["createdAt", "DESC"],
+          ["id", "DESC"],
+        ],
+        limit,
+        offset,
+      }),
+    ]);
+    return res.json({ data, total, limit, offset });
+  } catch (error) {
+    return handleError(res, error, "Gagal mengambil riwayat aktivitas.");
+  }
+}
+
+async function updateSession(req, res) {
+  try {
+    validateSessionId(req.params.sessionId);
+    const updated = await sequelize.transaction(async (transaction) => {
+      const session = await StockOpnameSession.findByPk(req.params.sessionId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!session) {
+        throw new ServiceError(404, "Sesi Stock Opname tidak ditemukan.");
+      }
+      if (session.status !== "draft") {
+        throw new ServiceError(
+          409,
+          "Informasi sesi hanya dapat diubah saat status draft.",
+        );
+      }
+
+      const updates = {};
+      if (req.body.title !== undefined) {
+        const title =
+          typeof req.body.title === "string" ? req.body.title.trim() : "";
+        if (!title || title.length > MAX_TITLE_LENGTH) {
+          throw new ServiceError(
+            400,
+            `Nama sesi wajib diisi dan maksimal ${MAX_TITLE_LENGTH} karakter.`,
+          );
+        }
+        updates.title = title;
+      }
+      if (req.body.opnameDate !== undefined) {
+        const dateValue = parseDate(req.body.opnameDate);
+        if (!dateValue) throw new ServiceError(400, "Tanggal sesi tidak valid.");
+        updates.opnameDate = dateValue;
+      }
+      if (req.body.notes !== undefined) {
+        updates.notes = parseText(
+          req.body.notes,
+          MAX_NOTES_LENGTH,
+          "Catatan",
+        );
+      }
+      if (Object.keys(updates).length === 0) {
+        throw new ServiceError(400, "Tidak ada informasi sesi yang diperbarui.");
+      }
+      const previousData = Object.fromEntries(
+        Object.keys(updates).map((field) => [field, session.get(field)]),
+      );
+      await session.update(updates, { transaction });
+      await recordAuditEvent({
+        sessionId: session.id,
+        actorUserId: req.user.id,
+        eventType: "session_updated",
+        previousData,
+        newData: updates,
+        transaction,
+      });
+      return session;
+    });
+
+    const data = await StockOpnameSession.findByPk(updated.id, {
+      include: buildSessionInclude(),
+    });
+    return res.json({ message: "Sesi berhasil diperbarui.", data });
+  } catch (error) {
+    return handleError(res, error, "Gagal memperbarui sesi.");
+  }
+}
+
+async function updateAssignments(req, res) {
+  try {
+    validateSessionId(req.params.sessionId);
+    const assignments = req.body.assignments;
+    if (!Array.isArray(assignments)) {
+      throw new ServiceError(400, "Daftar penugasan tidak valid.");
+    }
+    const seenItems = new Set();
+    for (const assignment of assignments) {
+      if (
+        !assignment ||
+        !isUuid(assignment.itemId) ||
+        (assignment.userId !== null && !isUuid(assignment.userId)) ||
+        seenItems.has(assignment.itemId)
+      ) {
+        throw new ServiceError(400, "Data penugasan barang tidak valid.");
+      }
+      seenItems.add(assignment.itemId);
+    }
+
+    const changed = await sequelize.transaction(async (transaction) => {
+      const session = await StockOpnameSession.findByPk(req.params.sessionId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!session) {
+        throw new ServiceError(404, "Sesi Stock Opname tidak ditemukan.");
+      }
+      if (!EDITABLE_STATUSES.includes(session.status)) {
+        throw new ServiceError(
+          409,
+          "Petugas tidak dapat diubah pada status sesi ini.",
+        );
+      }
+
+      const sessionItems = await StockOpnameItem.findAll({
+        where: { sessionId: session.id },
+        order: [["itemId", "ASC"]],
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      const sessionItemsById = new Map(
+        sessionItems.map((item) => [item.itemId, item]),
+      );
+      if (assignments.some(({ itemId }) => !sessionItemsById.has(itemId))) {
+        throw new ServiceError(
+          400,
+          "Barang yang ditugaskan tidak termasuk dalam sesi.",
+        );
+      }
+
+      const userIds = [
+        ...new Set(
+          assignments
+            .map(({ userId }) => userId)
+            .filter((userId) => userId !== null),
+        ),
+      ];
+      const staff = userIds.length
+        ? await User.findAll({
+            where: { id: { [Op.in]: userIds }, role: "staff", isActive: true },
+            attributes: ["id", "name"],
+            transaction,
+          })
+        : [];
+      if (staff.length !== userIds.length) {
+        throw new ServiceError(
+          400,
+          "Petugas harus merupakan akun staff yang aktif.",
+        );
+      }
+      const previousUserIds = assignments
+        .map(({ itemId }) => sessionItemsById.get(itemId)?.assignedUserId)
+        .filter(Boolean);
+      const assignmentUsers = await User.findAll({
+        where: {
+          id: { [Op.in]: [...new Set([...previousUserIds, ...userIds])] },
+        },
+        attributes: ["id", "name"],
+        transaction,
+      });
+      const userNames = new Map(
+        assignmentUsers.map((user) => [user.id, user.name]),
+      );
+
+      for (const { itemId, userId } of assignments) {
+        const sessionItem = sessionItemsById.get(itemId);
+        if (sessionItem.assignedUserId === userId) continue;
+
+        const previousAssignment = {
+          userId: sessionItem.assignedUserId,
+          name: userNames.get(sessionItem.assignedUserId) || null,
+        };
+        const newAssignment = {
+          userId,
+          name: userId ? userNames.get(userId) || null : null,
+        };
+        const assignedAt = new Date();
+        await sessionItem.update(
+          {
+            assignedUserId: userId,
+            assignedByUserId: req.user.id,
+            assignedAt,
+            countedByUserId: null,
+            countedAt: null,
+            systemStockAtCount: null,
+            physicalStock: null,
+            difference: null,
+            stockVersionAtCount: null,
+            varianceReason: null,
+            notes: null,
+            countStatus: "pending",
+          },
+          { transaction },
+        );
+        await recordAuditEvent({
+          sessionId: session.id,
+          stockOpnameItemId: sessionItem.id,
+          itemId: sessionItem.itemId,
+          actorUserId: req.user.id,
+          eventType: "assignment_changed",
+          previousData: previousAssignment,
+          newData: { ...newAssignment, assignedAt },
+          transaction,
+        });
+      }
+
+      const participantRows = await StockOpnameParticipant.findAll({
+        where: { sessionId: session.id },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      const assignedUserIds = new Set(
+        sessionItems
+          .map((item) => item.assignedUserId)
+          .filter(Boolean),
+      );
+      const existingParticipantIds = new Set(
+        participantRows.map((participant) => participant.userId),
+      );
+      for (const userId of assignedUserIds) {
+        if (!existingParticipantIds.has(userId)) {
+          await StockOpnameParticipant.create(
+            {
+              sessionId: session.id,
+              userId,
+              status: "active",
+              assignedAt: new Date(),
+            },
+            { transaction },
+          );
+        }
+      }
+      const currentParticipants = await StockOpnameParticipant.findAll({
+        where: { sessionId: session.id },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      for (const participant of currentParticipants) {
+        const assignedItems = sessionItems.filter(
+          (item) => item.assignedUserId === participant.userId,
+        );
+        const allCounted =
+          assignedItems.length > 0 &&
+          assignedItems.every((item) => item.countStatus === "counted");
+        const status =
+          assignedItems.length === 0
+            ? "removed"
+            : allCounted
+              ? "completed"
+              : "active";
+        const completedAt =
+          status === "completed"
+            ? participant.completedAt || new Date()
+            : null;
+        const assignedAt =
+          assignedItems.length > 0 && participant.status === "removed"
+            ? new Date()
+            : participant.assignedAt;
+        if (
+          participant.status !== status ||
+          participant.completedAt?.getTime() !== completedAt?.getTime() ||
+          participant.assignedAt?.getTime() !== assignedAt?.getTime()
+        ) {
+          await participant.update(
+            { status, completedAt, assignedAt },
+            { transaction },
+          );
+        }
+      }
+
+      return session;
+    });
+
+    const data = await StockOpnameSession.findByPk(changed.id, {
+      include: buildSessionInclude(),
+    });
+    return res.json({ message: "Penugasan berhasil diperbarui.", data });
+  } catch (error) {
+    return handleError(res, error, "Gagal memperbarui penugasan.");
+  }
+}
+
+async function startSession(req, res) {
+  try {
+    validateSessionId(req.params.sessionId);
+    const session = await sequelize.transaction(async (transaction) => {
+      const current = await StockOpnameSession.findByPk(req.params.sessionId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!current) {
+        throw new ServiceError(404, "Sesi Stock Opname tidak ditemukan.");
+      }
+      if (current.status !== "draft") {
+        throw new ServiceError(409, "Sesi tidak lagi berstatus draft.");
+      }
+      const items = await StockOpnameItem.findAll({
+        where: { sessionId: current.id },
+        attributes: ["id", "assignedUserId"],
+        transaction,
+      });
+      if (items.length === 0 || items.some((item) => !item.assignedUserId)) {
+        throw new ServiceError(
+          409,
+          "Tetapkan petugas untuk semua barang sebelum memulai sesi.",
+        );
+      }
+      const activeStaffCount = await User.count({
+        where: {
+          id: { [Op.in]: items.map((item) => item.assignedUserId) },
+          role: "staff",
+          isActive: true,
+        },
+        transaction,
+      });
+      if (activeStaffCount !== new Set(items.map((item) => item.assignedUserId)).size) {
+        throw new ServiceError(
+          409,
+          "Pastikan semua petugas sesi masih aktif sebelum memulai.",
+        );
+      }
+      const startedAt = new Date();
+      await current.update(
+        {
+          status: "in_progress",
+          startedBy: req.user.id,
+          startedAt,
+        },
+        { transaction },
+      );
+      await recordAuditEvent({
+        sessionId: current.id,
+        actorUserId: req.user.id,
+        eventType: "session_started",
+        previousData: { status: "draft" },
+        newData: { status: "in_progress", startedAt },
+        transaction,
+      });
+      return current;
+    });
+
+    const data = await StockOpnameSession.findByPk(session.id, {
+      include: buildSessionInclude(),
+    });
+    return res.json({ message: "Sesi Stock Opname dimulai.", data });
+  } catch (error) {
+    return handleError(res, error, "Gagal memulai sesi.");
+  }
+}
+
+async function saveCount(req, res) {
+  try {
+    const physicalStock = parseStock(req.body.physicalStock);
+    if (physicalStock === null) {
+      throw new ServiceError(
+        400,
+        "Stok fisik harus berupa angka bulat 0 atau lebih.",
+      );
+    }
+    const varianceReason =
+      req.body.varianceReason === undefined || req.body.varianceReason === ""
+        ? null
+        : parseText(req.body.varianceReason, MAX_REASON_LENGTH, "Alasan selisih");
+    const notes =
+      req.body.notes === undefined
+        ? null
+        : parseText(req.body.notes, MAX_NOTES_LENGTH, "Catatan");
+
+    const sessionId = req.params.sessionId;
+    const itemId = req.params.itemId;
+    if (!isUuid(itemId)) {
+      throw new ServiceError(400, "Barang pada sesi tidak valid.");
+    }
+
+    await sequelize.transaction(async (transaction) => {
+      const session = await requireSessionAccess(
+        sessionId,
+        req.user,
+        transaction,
+      );
+      if (!["in_progress", "revision_required"].includes(session.status)) {
+        throw new ServiceError(
+          409,
+          "Penghitungan tidak dapat diubah pada status sesi ini.",
+        );
+      }
+      if (req.user.role !== "staff") {
+        throw new ServiceError(
+          403,
+          "Hasil hitung hanya dapat dimasukkan oleh staff yang ditugaskan.",
+        );
+      }
+
+      const sessionItem = await StockOpnameItem.findOne({
+        where: { sessionId, itemId, assignedUserId: req.user.id },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!sessionItem) {
+        throw new ServiceError(
+          403,
+          "Barang ini tidak ditugaskan kepada Anda.",
+        );
+      }
+      const item = await Item.findByPk(itemId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!item) throw new ServiceError(404, "Barang tidak ditemukan.");
+
+      const difference = physicalStock - Number(item.stock);
+      if (difference !== 0 && !varianceReason) {
+        throw new ServiceError(
+          400,
+          "Alasan wajib diisi jika terdapat selisih stok.",
+        );
+      }
+      const previousData = getCountSnapshot(sessionItem);
+      const countedAt = new Date();
+      const newData = {
+        countStatus: "counted",
+        systemStockAtCount: Number(item.stock),
+        physicalStock,
+        difference,
+        stockVersionAtCount: Number(item.stockVersion),
+        countedByUserId: req.user.id,
+        countedAt,
+        varianceReason,
+        notes,
+      };
+      const isRecount =
+        sessionItem.countStatus === "counted" ||
+        sessionItem.physicalStock !== null;
+      await sessionItem.update(
+        newData,
+        { transaction },
+      );
+      await recordAuditEvent({
+        sessionId,
+        stockOpnameItemId: sessionItem.id,
+        itemId,
+        actorUserId: req.user.id,
+        eventType: isRecount ? "count_revised" : "count_saved",
+        previousData,
+        newData,
+        transaction,
+      });
+
+      const pendingAssignedItems = await StockOpnameItem.count({
+        where: {
+          sessionId,
+          assignedUserId: req.user.id,
+          countStatus: "pending",
+        },
+        transaction,
+      });
+      await StockOpnameParticipant.update(
+        {
+          status: pendingAssignedItems === 0 ? "completed" : "active",
+          completedAt: pendingAssignedItems === 0 ? new Date() : null,
+        },
+        {
+          where: {
+            sessionId,
+            userId: req.user.id,
+            status: { [Op.in]: ["active", "completed"] },
+          },
+          transaction,
+        },
+      );
+    });
+
+    const data = await StockOpnameSession.findByPk(sessionId, {
+      include: buildSessionInclude(req.user.id),
+    });
+    return res.json({ message: "Hasil hitung berhasil disimpan.", data });
+  } catch (error) {
+    return handleError(res, error, "Gagal menyimpan hasil hitung.");
+  }
+}
+
+async function submitForReview(req, res) {
+  try {
+    const session = await sequelize.transaction(async (transaction) => {
+      const current = await requireSessionAccess(
+        req.params.sessionId,
+        req.user,
+        transaction,
+      );
+      await current.reload({
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!["in_progress", "revision_required"].includes(current.status)) {
+        throw new ServiceError(
+          409,
+          "Sesi tidak dapat dikirim untuk pemeriksaan pada status ini.",
+        );
+      }
+      const [total, pending] = await Promise.all([
+        StockOpnameItem.count({
+          where: { sessionId: current.id },
+          transaction,
+        }),
+        StockOpnameItem.count({
+          where: { sessionId: current.id, countStatus: "pending" },
+          transaction,
+        }),
+      ]);
+      if (total === 0 || pending > 0) {
+        throw new ServiceError(
+          409,
+          "Semua barang harus selesai dihitung sebelum dikirim untuk pemeriksaan.",
+        );
+      }
+      const previousData = {
+        status: current.status,
+        reviewNotes: current.reviewNotes,
+      };
+      const submittedAt = new Date();
+      await current.update(
+        {
+          status: "pending_review",
+          reviewNotes: null,
+          submittedBy: req.user.id,
+          submittedAt,
+        },
+        { transaction },
+      );
+      await recordAuditEvent({
+        sessionId: current.id,
+        actorUserId: req.user.id,
+        eventType: "session_submitted",
+        previousData,
+        newData: { status: "pending_review", submittedAt },
+        transaction,
+      });
+      return current;
+    });
+
+    const data = await StockOpnameSession.findByPk(session.id, {
+      include: buildSessionInclude(
+        req.user.role === "admin" ? null : req.user.id,
+      ),
+    });
+    return res.json({ message: "Sesi dikirim untuk pemeriksaan.", data });
+  } catch (error) {
+    return handleError(res, error, "Gagal mengirim sesi untuk pemeriksaan.");
+  }
+}
+
+async function requestRevision(req, res) {
+  try {
+    validateSessionId(req.params.sessionId);
+    const reviewNotes = parseText(
+      req.body.notes,
+      MAX_NOTES_LENGTH,
+      "Catatan revisi",
+    );
+    if (!reviewNotes) {
+      throw new ServiceError(400, "Catatan revisi wajib diisi.");
+    }
+
+    const session = await sequelize.transaction(async (transaction) => {
+      const current = await StockOpnameSession.findByPk(req.params.sessionId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!current) {
+        throw new ServiceError(404, "Sesi Stock Opname tidak ditemukan.");
+      }
+      if (current.status !== "pending_review") {
+        throw new ServiceError(
+          409,
+          "Revisi hanya dapat diminta saat sesi menunggu pemeriksaan.",
+        );
+      }
+      const revisionRequestedAt = new Date();
+      const previousData = {
+        status: current.status,
+        reviewNotes: current.reviewNotes,
+      };
+      await StockOpnameItem.update(
+        { countStatus: "pending" },
+        { where: { sessionId: current.id }, transaction },
+      );
+      await StockOpnameParticipant.update(
+        { status: "active", completedAt: null },
+        {
+          where: { sessionId: current.id, status: { [Op.ne]: "removed" } },
+          transaction,
+        },
+      );
+      await current.update(
+        {
+          status: "revision_required",
+          reviewNotes,
+          reviewedBy: req.user.id,
+          reviewedAt: revisionRequestedAt,
+        },
+        { transaction },
+      );
+      await recordAuditEvent({
+        sessionId: current.id,
+        actorUserId: req.user.id,
+        eventType: "revision_requested",
+        previousData,
+        newData: {
+          status: "revision_required",
+          reviewNotes,
+          requestedAt: revisionRequestedAt,
+        },
+        transaction,
+      });
+      return current;
+    });
+
+    const data = await StockOpnameSession.findByPk(session.id, {
+      include: buildSessionInclude(),
+    });
+    return res.json({ message: "Revisi penghitungan diminta.", data });
+  } catch (error) {
+    return handleError(res, error, "Gagal meminta revisi.");
+  }
+}
+
+async function finalizeSession(req, res) {
+  try {
+    validateSessionId(req.params.sessionId);
+    const result = await sequelize.transaction(async (transaction) => {
+      const session = await StockOpnameSession.findByPk(req.params.sessionId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!session) {
+        throw new ServiceError(404, "Sesi Stock Opname tidak ditemukan.");
+      }
+      if (session.status === "completed") {
+        return { session, alreadyFinalized: true };
+      }
+      if (session.status === "cancelled") {
+        throw new ServiceError(409, "Sesi yang dibatalkan tidak dapat difinalisasi.");
+      }
+      if (session.status !== "pending_review") {
+        throw new ServiceError(
+          409,
+          "Sesi harus menunggu pemeriksaan sebelum difinalisasi.",
+        );
+      }
+
+      const sessionItems = await StockOpnameItem.findAll({
+        where: { sessionId: session.id },
+        order: [["itemId", "ASC"]],
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (
+        sessionItems.length === 0 ||
+        sessionItems.some(
+          (sessionItem) =>
+            sessionItem.countStatus !== "counted" ||
+            sessionItem.physicalStock === null ||
+            sessionItem.systemStockAtCount === null ||
+            sessionItem.stockVersionAtCount === null,
+        )
+      ) {
+        throw new ServiceError(
+          409,
+          "Sesi belum memiliki hasil hitung lengkap dan tidak dapat difinalisasi.",
+        );
+      }
+
+      const items = await Item.findAll({
+        where: {
+          id: { [Op.in]: sessionItems.map((sessionItem) => sessionItem.itemId) },
+        },
+        order: [["id", "ASC"]],
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      const itemsById = new Map(items.map((item) => [item.id, item]));
+      if (itemsById.size !== sessionItems.length) {
+        throw new ServiceError(
+          409,
+          "Sebagian barang sesi sudah tidak tersedia. Stok tidak diubah.",
+        );
+      }
+
+      for (const sessionItem of sessionItems) {
+        const item = itemsById.get(sessionItem.itemId);
+        const versionAtCount = Number(sessionItem.stockVersionAtCount);
+        const currentVersion = Number(item.stockVersion);
+        if (currentVersion < versionAtCount) {
+          throw new ServiceError(
+            409,
+            `Versi stok ${item.name} tidak konsisten. Finalisasi dibatalkan.`,
+          );
+        }
+
+        const movements = await StockMovement.findAll({
+          where: {
+            itemId: item.id,
+            stockVersion: { [Op.gt]: versionAtCount },
+          },
+          attributes: ["stockVersion", "quantityDelta"],
+          order: [["stockVersion", "ASC"]],
+          transaction,
+        });
+        if (movements.length !== currentVersion - versionAtCount) {
+          throw new ServiceError(
+            409,
+            `Riwayat perubahan stok ${item.name} tidak lengkap. Finalisasi dibatalkan tanpa mengubah stok.`,
+          );
+        }
+
+        let movementDelta = 0;
+        movements.forEach((movement, index) => {
+          if (Number(movement.stockVersion) !== versionAtCount + index + 1) {
+            throw new ServiceError(
+              409,
+              `Urutan riwayat stok ${item.name} tidak valid. Finalisasi dibatalkan.`,
+            );
+          }
+          movementDelta += Number(movement.quantityDelta);
+        });
+
+        const expectedCurrentStock =
+          Number(sessionItem.systemStockAtCount) + movementDelta;
+        if (expectedCurrentStock !== Number(item.stock)) {
+          throw new ServiceError(
+            409,
+            `Saldo stok ${item.name} tidak cocok dengan riwayat perubahan. Finalisasi dibatalkan.`,
+          );
+        }
+
+        const finalStock = Number(sessionItem.physicalStock) + movementDelta;
+        if (!Number.isInteger(finalStock) || finalStock < 0 || finalStock > MAX_STOCK) {
+          throw new ServiceError(
+            409,
+            `Hasil rekonsiliasi ${item.name} berada di luar batas stok. Finalisasi dibatalkan.`,
+          );
+        }
+
+        const stockBefore = Number(item.stock);
+        const stockVersionBefore = Number(item.stockVersion);
+        const quantityDelta = finalStock - stockBefore;
+        await recordStockMovement({
+          item,
+          quantityDelta,
+          sourceType: "stock_opname",
+          sourceId: sessionItem.id,
+          userId: req.user.id,
+          transaction,
+        });
+        await recordAuditEvent({
+          sessionId: session.id,
+          stockOpnameItemId: sessionItem.id,
+          itemId: item.id,
+          actorUserId: req.user.id,
+          eventType: "stock_adjusted",
+          previousData: {
+            stock: stockBefore,
+            stockVersion: stockVersionBefore,
+          },
+          newData: {
+            stock: finalStock,
+            stockVersion: Number(item.stockVersion),
+            quantityDelta,
+            systemStockAtCount: Number(sessionItem.systemStockAtCount),
+            physicalStock: Number(sessionItem.physicalStock),
+            movementDelta,
+          },
+          transaction,
+        });
+      }
+
+      const finalizedAt = new Date();
+      await session.update(
+        {
+          status: "completed",
+          finalizedBy: req.user.id,
+          finalizedAt,
+          reviewedBy: req.user.id,
+          reviewedAt: finalizedAt,
+        },
+        { transaction },
+      );
+      await recordAuditEvent({
+        sessionId: session.id,
+        actorUserId: req.user.id,
+        eventType: "session_finalized",
+        previousData: { status: "pending_review" },
+        newData: {
+          status: "completed",
+          finalizedAt,
+          finalizedItemCount: sessionItems.length,
+        },
+        transaction,
+      });
+      return { session, alreadyFinalized: false };
+    });
+
+    const data = await StockOpnameSession.findByPk(result.session.id, {
+      include: buildSessionInclude(),
+    });
+    return res.json({
+      message: result.alreadyFinalized
+        ? "Sesi ini sudah pernah difinalisasi; tidak ada perubahan stok tambahan."
+        : "Sesi berhasil difinalisasi dan penyesuaian stok diterapkan.",
+      data,
+    });
+  } catch (error) {
+    return handleError(res, error, "Gagal memfinalisasi sesi.");
+  }
+}
+
+async function cancelSession(req, res) {
+  try {
+    validateSessionId(req.params.sessionId);
+    const session = await sequelize.transaction(async (transaction) => {
+      const current = await StockOpnameSession.findByPk(req.params.sessionId, {
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!current) {
+        throw new ServiceError(404, "Sesi Stock Opname tidak ditemukan.");
+      }
+      if (current.status === "completed") {
+        throw new ServiceError(409, "Sesi yang selesai tidak dapat dibatalkan.");
+      }
+      if (current.status === "cancelled") return current;
+      const previousStatus = current.status;
+      const cancelledAt = new Date();
+      await current.update(
+        {
+          status: "cancelled",
+          cancelledBy: req.user.id,
+          cancelledAt,
+        },
+        { transaction },
+      );
+      await recordAuditEvent({
+        sessionId: current.id,
+        actorUserId: req.user.id,
+        eventType: "session_cancelled",
+        previousData: { status: previousStatus },
+        newData: { status: "cancelled", cancelledAt },
+        transaction,
+      });
+      return current;
+    });
+
+    const data = await StockOpnameSession.findByPk(session.id, {
+      include: buildSessionInclude(),
+    });
+    return res.json({ message: "Sesi Stock Opname dibatalkan.", data });
+  } catch (error) {
+    return handleError(res, error, "Gagal membatalkan sesi.");
+  }
+}
+
+module.exports = {
+  getSessions,
+  createSession,
+  getSession,
+  getAuditEvents,
+  updateSession,
+  updateAssignments,
+  startSession,
+  saveCount,
+  submitForReview,
+  requestRevision,
+  finalizeSession,
+  cancelSession,
+};

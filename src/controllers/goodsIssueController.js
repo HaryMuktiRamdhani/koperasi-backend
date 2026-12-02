@@ -2,6 +2,7 @@ const { Op } = require("sequelize");
 const sequelize = require("../config/database");
 const { Item, User, GoodsIssue } = require("../../models");
 const ServiceError = require("../services/ServiceError");
+const { recordStockMovement } = require("../services/stockMovementService");
 
 const MAX_INT = 2147483647;
 const MAX_TEXT_LENGTH = 150;
@@ -189,7 +190,14 @@ async function create(req, res) {
         { transaction },
       );
 
-      await item.update({ stock: item.stock - quantityNumber }, { transaction });
+      await recordStockMovement({
+        item,
+        quantityDelta: -quantityNumber,
+        sourceType: "goods_issue",
+        sourceId: record.id,
+        userId: req.user.id,
+        transaction,
+      });
 
       return record;
     });

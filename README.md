@@ -64,8 +64,18 @@ Sistem ini menyediakan berbagai layanan, mulai dari pengelolaan pengguna, siswa,
 - Menambahkan, menampilkan, mengubah, dan menghapus data barang.
 - Mengelola nama dan harga barang.
 - Mengatur status barang, seperti Aktif, Nonaktif, dan Akan Datang.
+- Mencatat pergerakan stok untuk barang masuk, barang keluar, pembayaran, dan penyesuaian manual.
 
-### 6. Manajemen Tagihan
+### 6. Stock Opname
+
+- Admin membuat sesi dengan cakupan semua barang aktif atau pilihan barang.
+- Admin menetapkan satu staff untuk setiap barang; staff hanya melihat dan menghitung barang yang ditugaskan kepadanya.
+- Hasil hitung disimpan tanpa mengubah stok utama. Admin memeriksa, meminta revisi, atau memfinalisasi sesi.
+- Finalisasi merekonsiliasi pergerakan stok setelah penghitungan menggunakan ledger dan versi stok per barang. Jika riwayat tidak lengkap atau saldo tidak cocok, seluruh finalisasi dibatalkan.
+- Perubahan sesi, assignment, hasil hitung, revisi, dan rekonsiliasi disimpan di riwayat aktivitas.
+- Riwayat dari endpoint Stock Opname lama tetap dapat dibaca. Penulisan langsung melalui `POST /stock-opname` dinonaktifkan agar tidak melewati persetujuan.
+
+### 7. Manajemen Tagihan
 
 - Membuat tagihan untuk satu atau beberapa siswa.
 - Menampilkan dan mengubah data tagihan.
@@ -73,7 +83,7 @@ Sistem ini menyediakan berbagai layanan, mulai dari pengelolaan pengguna, siswa,
 - Menghubungkan tagihan dengan siswa dan barang.
 - Mengelola status pembayaran tagihan.
 
-### 7. Manajemen Pembayaran
+### 8. Manajemen Pembayaran
 
 - Mencatat pembayaran tagihan siswa.
 - Menampilkan riwayat pembayaran.
@@ -81,7 +91,7 @@ Sistem ini menyediakan berbagai layanan, mulai dari pengelolaan pengguna, siswa,
 - Memvalidasi nominal pembayaran.
 - Memperbarui status tagihan menjadi Lunas setelah pembayaran berhasil.
 
-### 8. Pengaturan Koperasi dan Sistem
+### 9. Pengaturan Koperasi dan Sistem
 
 **Profil Koperasi**
 - Mengelola nama, subtitle, dan logo koperasi.
@@ -112,6 +122,7 @@ Semua endpoint menggunakan prefix `/api`.
 | Kelas | `/classes` | Pengelolaan data kelas |
 | Siswa | `/students` | Pengelolaan data siswa |
 | Barang | `/items` | Pengelolaan data barang |
+| Stock Opname | `/stock-opname` | Riwayat opname lama (baca) dan workflow sesi |
 | Tagihan | `/bills` | Pengelolaan tagihan siswa |
 | Pembayaran | `/payments` | Pengelolaan transaksi pembayaran |
 | Pengguna | `/users` | Pengelolaan akun pengguna |
@@ -120,6 +131,23 @@ Semua endpoint menggunakan prefix `/api`.
 | Profil Koperasi | `/cooperative-profile` | Pengelolaan identitas koperasi |
 
 Endpoint tertentu membutuhkan autentikasi menggunakan JWT melalui header `Authorization` dengan skema `Bearer`.
+
+Endpoint sesi Stock Opname yang tersedia:
+
+| Method | Endpoint | Akses |
+| --- | --- | --- |
+| `GET` | `/stock-opname/sessions` | Admin dan staff |
+| `POST` | `/stock-opname/sessions` | Admin |
+| `GET` | `/stock-opname/sessions/:sessionId` | Admin dan staff yang ditugaskan |
+| `PATCH` | `/stock-opname/sessions/:sessionId` | Admin, saat draft |
+| `PUT` | `/stock-opname/sessions/:sessionId/assignments` | Admin |
+| `POST` | `/stock-opname/sessions/:sessionId/start` | Admin |
+| `POST` | `/stock-opname/sessions/:sessionId/items/:itemId/count` | Staff yang ditugaskan |
+| `POST` | `/stock-opname/sessions/:sessionId/submit` | Admin atau peserta staff |
+| `POST` | `/stock-opname/sessions/:sessionId/request-revision` | Admin |
+| `POST` | `/stock-opname/sessions/:sessionId/finalize` | Admin |
+| `POST` | `/stock-opname/sessions/:sessionId/cancel` | Admin |
+| `GET` | `/stock-opname/sessions/:sessionId/audit` | Admin, riwayat berpaginasi |
 
 ## Database dan Relasi Data
 
@@ -134,6 +162,11 @@ Beberapa tabel utama yang digunakan:
 | `classes` | Menyimpan data kelas |
 | `jurusan` | Menyimpan data jurusan |
 | `items` | Menyimpan data barang |
+| `stock_movements` | Ledger pergerakan stok dengan versi berurutan per barang |
+| `stock_opname_sessions` | Status, cakupan, pembuat, dan finalisasi sesi |
+| `stock_opname_items` | Snapshot barang, penugasan staff, dan hasil hitung |
+| `stock_opname_participants` | Daftar staff yang terlibat dalam sesi |
+| `stock_opname_audit_events` | Riwayat perubahan operasional, penghitungan, dan penyesuaian stok |
 | `bills` | Menyimpan data tagihan |
 | `payments` | Menyimpan data pembayaran |
 | `sessions` | Menyimpan sesi login pengguna |
@@ -178,13 +211,20 @@ Backend menggunakan file `.env` untuk menyimpan konfigurasi aplikasi.
 | `DB_PASSWORD` | Password database |
 | `JWT_SECRET` | Secret untuk autentikasi JWT |
 | `JWT_EXPIRES_IN` | Durasi berlaku JWT |
+| `APP_ENCRYPTION_KEY` | Kunci aplikasi untuk mengenkripsi secret keamanan |
+| `INITIAL_ADMIN_EMAIL` | Email akun bootstrap admin, hanya untuk seeder awal |
+| `INITIAL_ADMIN_PASSWORD` | Password bootstrap admin minimal 12 karakter, hanya untuk seeder awal |
 
 ### Instalasi dan Menjalankan Server
 
-Jalankan perintah berikut pada terminal:
+Salin `.env.example` menjadi `.env`, lalu isi konfigurasi PostgreSQL dan
+secret khusus untuk lingkungan Anda. Jangan membagikan file `.env`.
+
+Jalankan perintah berikut dari folder `backend`:
 
 ```bash
-npm install
+npm ci
+npx sequelize-cli db:migrate
 npm run dev
 ```
 
@@ -199,7 +239,15 @@ npm start
 
 Backend menggunakan Sequelize CLI untuk mengelola struktur database melalui migration dan seeder.
 
-Seeder admin tersedia pada folder `seeders`.
+Migration dari `001` sampai `028` diterapkan dengan perintah `db:migrate` di
+atas; migration yang sudah diterapkan tidak dijalankan ulang dan tidak mereset
+data. Periksa status dengan `npx sequelize-cli db:migrate:status`.
+
+Seeder admin awal tersedia pada folder `seeders`. Sebelum menjalankannya pada
+database kosong, atur `INITIAL_ADMIN_EMAIL` dan `INITIAL_ADMIN_PASSWORD` di
+`.env`; seeder menolak password kosong atau kurang dari 12 karakter dan tidak
+menyimpan password default di source code. Jalankan `npx sequelize-cli
+db:seed:all` hanya sekali untuk database yang memerlukan admin awal.
 
 ## Struktur Folder
 
