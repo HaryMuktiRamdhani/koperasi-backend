@@ -18,6 +18,16 @@ const MAX_REASON_LENGTH = 150;
 const MAX_NOTES_LENGTH = 1000;
 const SESSION_NUMBER_LOCK_KEY = 2026120201;
 const EDITABLE_STATUSES = ["draft", "in_progress", "revision_required"];
+const COUNT_RESULT_FIELDS = [
+  "countStatus",
+  "physicalStock",
+  "systemStockAtCount",
+  "difference",
+  "stockVersionAtCount",
+  "countedByUserId",
+  "countedAt",
+  "varianceReason",
+];
 
 function isUuid(value) {
   return (
@@ -200,6 +210,67 @@ function buildSessionInclude(staffId = null) {
   ];
 }
 
+function isCompleteCount(item) {
+  const physicalStock = Number(item.physicalStock);
+  const systemStockAtCount = Number(item.systemStockAtCount);
+  const difference = Number(item.difference);
+  const stockVersionAtCount = Number(item.stockVersionAtCount);
+
+  return (
+    item.countStatus === "counted" &&
+    item.physicalStock !== null &&
+    Number.isInteger(physicalStock) &&
+    physicalStock >= 0 &&
+    physicalStock <= MAX_STOCK &&
+    item.systemStockAtCount !== null &&
+    Number.isInteger(systemStockAtCount) &&
+    systemStockAtCount >= 0 &&
+    systemStockAtCount <= MAX_STOCK &&
+    Number.isInteger(difference) &&
+    difference === physicalStock - systemStockAtCount &&
+    item.stockVersionAtCount !== null &&
+    Number.isInteger(stockVersionAtCount) &&
+    stockVersionAtCount >= 0 &&
+    Boolean(item.countedByUserId) &&
+    Boolean(item.countedAt) &&
+    (difference === 0 || Boolean(item.varianceReason?.trim()))
+  );
+}
+
+function getCountSummary(items) {
+  const counted = items.filter(isCompleteCount).length;
+  return {
+    total: items.length,
+    counted,
+    pending: items.length - counted,
+  };
+}
+
+async function getCountSummaries(sessionIds) {
+  const summaries = new Map(
+    sessionIds.map((sessionId) => [
+      sessionId,
+      { total: 0, counted: 0, pending: 0 },
+    ]),
+  );
+  if (!sessionIds.length) return summaries;
+
+  const items = await StockOpnameItem.findAll({
+    where: { sessionId: { [Op.in]: sessionIds } },
+    attributes: ["sessionId", ...COUNT_RESULT_FIELDS],
+  });
+  const itemsBySession = new Map();
+  for (const item of items) {
+    const sessionItems = itemsBySession.get(item.sessionId) || [];
+    sessionItems.push(item);
+    itemsBySession.set(item.sessionId, sessionItems);
+  }
+  for (const [sessionId, sessionItems] of itemsBySession) {
+    summaries.set(sessionId, getCountSummary(sessionItems));
+  }
+  return summaries;
+}
+
 async function buildNextSessionNumber(dateValue, transaction) {
   const prefix = `SO-${dateValue.replace(/-/g, "")}-`;
   const last = await StockOpnameSession.findOne({
@@ -264,7 +335,15 @@ async function getSessions(req, res) {
         ["createdAt", "DESC"],
       ],
     });
-    return res.json(data);
+    const countSummaries = await getCountSummaries(
+      data.map((session) => session.id),
+    );
+    return res.json(
+      data.map((session) => ({
+        ...session.toJSON(),
+        countSummary: countSummaries.get(session.id),
+      })),
+    );
   } catch (error) {
     return handleError(res, error, "Gagal mengambil sesi Stock Opname.");
   }
@@ -294,22 +373,7 @@ async function getStaffSummary(req, res) {
         raw: true,
       }),
       StockOpnameItem.findAll({
-        attributes: [
-          "sessionId",
-          [
-            sequelize.fn("COUNT", sequelize.col("StockOpnameItem.id")),
-            "assignedCount",
-          ],
-          [
-            sequelize.fn(
-              "SUM",
-              sequelize.literal(
-                `CASE WHEN "StockOpnameItem"."countStatus" = 'counted' THEN 1 ELSE 0 END`,
-              ),
-            ),
-            "countedCount",
-          ],
-        ],
+        attributes: ["sessionId", ...COUNT_RESULT_FIELDS],
         where: { assignedUserId: req.user.id },
         include: [
           {
@@ -319,7 +383,6 @@ async function getStaffSummary(req, res) {
             required: true,
           },
         ],
-        group: ["StockOpnameItem.sessionId"],
         raw: true,
       }),
     ]);
@@ -331,8 +394,8 @@ async function getStaffSummary(req, res) {
     let counted = 0;
     assignmentRows.forEach((row) => {
       sessionIds.add(row.sessionId);
-      assigned += Number(row.assignedCount) || 0;
-      counted += Number(row.countedCount) || 0;
+      assigned += 1;
+      if (isCompleteCount(row)) counted += 1;
     });
 
     return res.json({
@@ -623,7 +686,11 @@ async function getSession(req, res) {
         req.user.role === "admin" ? null : req.user.id,
       ),
     });
-    return res.json(data);
+    const countSummaries = await getCountSummaries([session.id]);
+    return res.json({
+      ...data.toJSON(),
+      countSummary: countSummaries.get(session.id),
+    });
   } catch (error) {
     return handleError(res, error, "Gagal mengambil detail sesi.");
   }
@@ -918,8 +985,7 @@ async function updateAssignments(req, res) {
           (item) => item.assignedUserId === participant.userId,
         );
         const allCounted =
-          assignedItems.length > 0 &&
-          assignedItems.every((item) => item.countStatus === "counted");
+          assignedItems.length > 0 && assignedItems.every(isCompleteCount);
         const status =
           assignedItems.length === 0
             ? "removed"
@@ -1124,18 +1190,20 @@ async function saveCount(req, res) {
         transaction,
       });
 
-      const pendingAssignedItems = await StockOpnameItem.count({
+      const assignedItems = await StockOpnameItem.findAll({
         where: {
           sessionId,
           assignedUserId: req.user.id,
-          countStatus: "pending",
         },
+        attributes: COUNT_RESULT_FIELDS,
         transaction,
       });
+      const allAssignedItemsComplete =
+        assignedItems.length > 0 && assignedItems.every(isCompleteCount);
       await StockOpnameParticipant.update(
         {
-          status: pendingAssignedItems === 0 ? "completed" : "active",
-          completedAt: pendingAssignedItems === 0 ? new Date() : null,
+          status: allAssignedItemsComplete ? "completed" : "active",
+          completedAt: allAssignedItemsComplete ? new Date() : null,
         },
         {
           where: {
@@ -1151,7 +1219,14 @@ async function saveCount(req, res) {
     const data = await StockOpnameSession.findByPk(sessionId, {
       include: buildSessionInclude(req.user.id),
     });
-    return res.json({ message: "Hasil hitung berhasil disimpan.", data });
+    const countSummaries = await getCountSummaries([sessionId]);
+    return res.json({
+      message: "Hasil hitung berhasil disimpan.",
+      data: {
+        ...data.toJSON(),
+        countSummary: countSummaries.get(sessionId),
+      },
+    });
   } catch (error) {
     return handleError(res, error, "Gagal menyimpan hasil hitung.");
   }
@@ -1159,7 +1234,7 @@ async function saveCount(req, res) {
 
 async function submitForReview(req, res) {
   try {
-    const session = await sequelize.transaction(async (transaction) => {
+    const result = await sequelize.transaction(async (transaction) => {
       const current = await requireSessionAccess(
         req.params.sessionId,
         req.user,
@@ -1175,21 +1250,15 @@ async function submitForReview(req, res) {
           "Sesi tidak dapat dikirim untuk pemeriksaan pada status ini.",
         );
       }
-      const [total, pending] = await Promise.all([
-        StockOpnameItem.count({
-          where: { sessionId: current.id },
-          transaction,
-        }),
-        StockOpnameItem.count({
-          where: { sessionId: current.id, countStatus: "pending" },
-          transaction,
-        }),
-      ]);
-      if (total === 0 || pending > 0) {
-        throw new ServiceError(
-          409,
-          "Semua barang harus selesai dihitung sebelum dikirim untuk pemeriksaan.",
-        );
+      const sessionItems = await StockOpnameItem.findAll({
+        where: { sessionId: current.id },
+        attributes: COUNT_RESULT_FIELDS,
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      const countSummary = getCountSummary(sessionItems);
+      if (countSummary.total === 0 || countSummary.pending > 0) {
+        return { blocked: true, countSummary };
       }
       const previousData = {
         status: current.status,
@@ -1213,15 +1282,30 @@ async function submitForReview(req, res) {
         newData: { status: "pending_review", submittedAt },
         transaction,
       });
-      return current;
+      return { session: current, countSummary };
     });
 
-    const data = await StockOpnameSession.findByPk(session.id, {
+    if (result.blocked) {
+      return res.status(409).json({
+        message:
+          "Semua barang harus selesai dihitung sebelum dikirim untuk pemeriksaan.",
+        pendingCount: result.countSummary.pending,
+        countSummary: result.countSummary,
+      });
+    }
+
+    const data = await StockOpnameSession.findByPk(result.session.id, {
       include: buildSessionInclude(
         req.user.role === "admin" ? null : req.user.id,
       ),
     });
-    return res.json({ message: "Sesi dikirim untuk pemeriksaan.", data });
+    return res.json({
+      message: "Sesi dikirim untuk pemeriksaan.",
+      data: {
+        ...data.toJSON(),
+        countSummary: result.countSummary,
+      },
+    });
   } catch (error) {
     return handleError(res, error, "Gagal mengirim sesi untuk pemeriksaan.");
   }
@@ -1334,13 +1418,7 @@ async function finalizeSession(req, res) {
       });
       if (
         sessionItems.length === 0 ||
-        sessionItems.some(
-          (sessionItem) =>
-            sessionItem.countStatus !== "counted" ||
-            sessionItem.physicalStock === null ||
-            sessionItem.systemStockAtCount === null ||
-            sessionItem.stockVersionAtCount === null,
-        )
+        sessionItems.some((sessionItem) => !isCompleteCount(sessionItem))
       ) {
         throw new ServiceError(
           409,
