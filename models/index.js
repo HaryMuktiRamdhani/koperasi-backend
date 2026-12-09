@@ -152,6 +152,10 @@ StockOpnameItem.belongsTo(User, {
   as: "assignmentActor",
   foreignKey: "assignedByUserId",
 });
+StockOpnameItem.belongsTo(User, {
+  as: "revisionRequester",
+  foreignKey: "revisionRequestedBy",
+});
 StockOpnameSession.hasMany(StockOpnameAuditEvent, {
   as: "auditEvents",
   foreignKey: "sessionId",

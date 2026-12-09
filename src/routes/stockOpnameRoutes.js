@@ -43,6 +43,7 @@ router.post(
 );
 router.post(
   "/sessions/:sessionId/submit",
+  requireRole("admin"),
   sessionController.submitForReview,
 );
 router.post(

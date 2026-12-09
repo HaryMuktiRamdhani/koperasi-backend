@@ -27,6 +27,13 @@ const COUNT_RESULT_FIELDS = [
   "countedByUserId",
   "countedAt",
   "varianceReason",
+  "taskStatus",
+];
+const PARTICIPANT_STATUSES = [
+  "active",
+  "completed",
+  "revision_required",
+  "revised",
 ];
 
 function isUuid(value) {
@@ -130,6 +137,11 @@ function getCountSnapshot(sessionItem) {
     countedAt: sessionItem.countedAt,
     varianceReason: sessionItem.varianceReason,
     notes: sessionItem.notes,
+    taskStatus: sessionItem.taskStatus,
+    revisionNotes: sessionItem.revisionNotes,
+    revisionRequestedBy: sessionItem.revisionRequestedBy,
+    revisionRequestedAt: sessionItem.revisionRequestedAt,
+    revisionCompletedAt: sessionItem.revisionCompletedAt,
   };
 }
 
@@ -169,7 +181,7 @@ function buildSessionInclude(staffId = null) {
         ? {
             where: {
               userId: staffId,
-              status: { [Op.in]: ["active", "completed"] },
+              status: { [Op.in]: PARTICIPANT_STATUSES },
             },
             required: false,
           }
@@ -237,6 +249,13 @@ function isCompleteCount(item) {
   );
 }
 
+function isSavedCount(item) {
+  return (
+    isCompleteCount(item) &&
+    ["saved", "revised"].includes(item.taskStatus)
+  );
+}
+
 function getCountSummary(items) {
   const counted = items.filter(isCompleteCount).length;
   return {
@@ -300,7 +319,7 @@ async function requireSessionAccess(sessionId, user, transaction) {
     where: {
       sessionId,
       userId: user.id,
-      status: { [Op.in]: ["active", "completed"] },
+      status: { [Op.in]: PARTICIPANT_STATUSES },
     },
     transaction,
   });
@@ -317,7 +336,7 @@ async function getSessions(req, res) {
       const participantRows = await StockOpnameParticipant.findAll({
         where: {
           userId: req.user.id,
-          status: { [Op.in]: ["active", "completed"] },
+          status: { [Op.in]: PARTICIPANT_STATUSES },
         },
         attributes: ["sessionId"],
       });
@@ -360,7 +379,7 @@ async function getStaffSummary(req, res) {
         attributes: ["sessionId"],
         where: {
           userId: req.user.id,
-          status: { [Op.in]: ["active", "completed"] },
+          status: { [Op.in]: PARTICIPANT_STATUSES },
         },
         include: [
           {
@@ -934,6 +953,11 @@ async function updateAssignments(req, res) {
             varianceReason: null,
             notes: null,
             countStatus: "pending",
+            taskStatus: "pending",
+            revisionNotes: null,
+            revisionRequestedBy: null,
+            revisionRequestedAt: null,
+            revisionCompletedAt: null,
           },
           { transaction },
         );
@@ -985,13 +1009,20 @@ async function updateAssignments(req, res) {
           (item) => item.assignedUserId === participant.userId,
         );
         const allCounted =
-          assignedItems.length > 0 && assignedItems.every(isCompleteCount);
+          assignedItems.length > 0 && assignedItems.every(isSavedCount);
+        const hasRevisionRequest = assignedItems.some(
+          (item) => item.taskStatus === "revision_required",
+        );
         const status =
           assignedItems.length === 0
             ? "removed"
-            : allCounted
-              ? "completed"
-              : "active";
+            : hasRevisionRequest
+              ? "revision_required"
+              : allCounted
+                ? assignedItems.some((item) => item.taskStatus === "revised")
+                  ? "revised"
+                  : "completed"
+                : "active";
         const completedAt =
           status === "completed"
             ? participant.completedAt || new Date()
@@ -1146,6 +1177,16 @@ async function saveCount(req, res) {
           "Barang ini tidak ditugaskan kepada Anda.",
         );
       }
+      const isRevision = session.status === "revision_required";
+      if (
+        isRevision &&
+        sessionItem.taskStatus !== "revision_required"
+      ) {
+        throw new ServiceError(
+          403,
+          "Hanya barang yang diminta untuk direvisi yang dapat diperbarui.",
+        );
+      }
       const item = await Item.findByPk(itemId, {
         transaction,
         lock: transaction.LOCK.UPDATE,
@@ -1171,24 +1212,34 @@ async function saveCount(req, res) {
         countedAt,
         varianceReason,
         notes,
+        taskStatus: isRevision ? "revised" : "saved",
+        ...(isRevision ? { revisionCompletedAt: countedAt } : {}),
       };
       const isRecount =
         sessionItem.countStatus === "counted" ||
         sessionItem.physicalStock !== null;
-      await sessionItem.update(
-        newData,
-        { transaction },
-      );
-      await recordAuditEvent({
-        sessionId,
-        stockOpnameItemId: sessionItem.id,
-        itemId,
-        actorUserId: req.user.id,
-        eventType: isRecount ? "count_revised" : "count_saved",
-        previousData,
-        newData,
-        transaction,
-      });
+      const isDuplicateSave =
+        !isRevision &&
+        isCompleteCount(sessionItem) &&
+        sessionItem.taskStatus === "saved" &&
+        Number(sessionItem.physicalStock) === physicalStock &&
+        Number(sessionItem.systemStockAtCount) === Number(item.stock) &&
+        Number(sessionItem.stockVersionAtCount) === Number(item.stockVersion) &&
+        sessionItem.varianceReason === varianceReason &&
+        sessionItem.notes === notes;
+      if (!isDuplicateSave) {
+        await sessionItem.update(newData, { transaction });
+        await recordAuditEvent({
+          sessionId,
+          stockOpnameItemId: sessionItem.id,
+          itemId,
+          actorUserId: req.user.id,
+          eventType: isRecount ? "count_revised" : "count_saved",
+          previousData,
+          newData: { ...newData, revisionNotes: sessionItem.revisionNotes },
+          transaction,
+        });
+      }
 
       const assignedItems = await StockOpnameItem.findAll({
         where: {
@@ -1199,21 +1250,75 @@ async function saveCount(req, res) {
         transaction,
       });
       const allAssignedItemsComplete =
-        assignedItems.length > 0 && assignedItems.every(isCompleteCount);
+        assignedItems.length > 0 && assignedItems.every(isSavedCount);
+      const hasPendingRevision = assignedItems.some(
+        (assignedItem) => assignedItem.taskStatus === "revision_required",
+      );
+      const participantStatus = hasPendingRevision
+        ? "revision_required"
+        : allAssignedItemsComplete
+          ? isRevision ||
+            assignedItems.some(
+              (assignedItem) => assignedItem.taskStatus === "revised",
+            )
+            ? "revised"
+            : "completed"
+          : "active";
+      const participantCompletedAt = ["completed", "revised"].includes(
+        participantStatus,
+      )
+        ? new Date()
+        : null;
       await StockOpnameParticipant.update(
         {
-          status: allAssignedItemsComplete ? "completed" : "active",
-          completedAt: allAssignedItemsComplete ? new Date() : null,
+          status: participantStatus,
+          completedAt: participantCompletedAt,
         },
         {
           where: {
             sessionId,
             userId: req.user.id,
-            status: { [Op.in]: ["active", "completed"] },
+            status: { [Op.in]: PARTICIPANT_STATUSES },
           },
           transaction,
         },
       );
+
+      const allSessionItems = await StockOpnameItem.findAll({
+        where: { sessionId },
+        attributes: COUNT_RESULT_FIELDS,
+        transaction,
+      });
+      const allSessionCountsComplete =
+        allSessionItems.length > 0 &&
+        allSessionItems.every(isSavedCount) &&
+        allSessionItems.every(
+          (sessionCount) => sessionCount.taskStatus !== "revision_required",
+        );
+      if (
+        allSessionCountsComplete &&
+        ["in_progress", "revision_required"].includes(session.status)
+      ) {
+        const previousStatus = session.status;
+        const submittedAt = new Date();
+        await session.update(
+          {
+            status: "pending_review",
+            reviewNotes: null,
+            submittedBy: req.user.id,
+            submittedAt,
+          },
+          { transaction },
+        );
+        await recordAuditEvent({
+          sessionId,
+          actorUserId: req.user.id,
+          eventType: "session_submitted",
+          previousData: { status: previousStatus },
+          newData: { status: "pending_review", submittedAt },
+          transaction,
+        });
+      }
     });
 
     const data = await StockOpnameSession.findByPk(sessionId, {
@@ -1234,6 +1339,13 @@ async function saveCount(req, res) {
 
 async function submitForReview(req, res) {
   try {
+    validateSessionId(req.params.sessionId);
+    if (req.user.role !== "admin") {
+      throw new ServiceError(
+        403,
+        "Hanya admin yang dapat mengirim sesi untuk pemeriksaan.",
+      );
+    }
     const result = await sequelize.transaction(async (transaction) => {
       const current = await requireSessionAccess(
         req.params.sessionId,
@@ -1257,8 +1369,18 @@ async function submitForReview(req, res) {
         lock: transaction.LOCK.UPDATE,
       });
       const countSummary = getCountSummary(sessionItems);
-      if (countSummary.total === 0 || countSummary.pending > 0) {
-        return { blocked: true, countSummary };
+      const unsavedCount = sessionItems.filter(
+        (sessionItem) => !isSavedCount(sessionItem),
+      ).length;
+      const pendingRevisionCount = sessionItems.filter(
+        (sessionItem) => sessionItem.taskStatus === "revision_required",
+      ).length;
+      if (
+        countSummary.total === 0 ||
+        unsavedCount > 0 ||
+        pendingRevisionCount > 0
+      ) {
+        return { blocked: true, countSummary, unsavedCount };
       }
       const previousData = {
         status: current.status,
@@ -1289,7 +1411,7 @@ async function submitForReview(req, res) {
       return res.status(409).json({
         message:
           "Semua barang harus selesai dihitung sebelum dikirim untuk pemeriksaan.",
-        pendingCount: result.countSummary.pending,
+        pendingCount: result.unsavedCount,
         countSummary: result.countSummary,
       });
     }
@@ -1313,14 +1435,32 @@ async function submitForReview(req, res) {
 
 async function requestRevision(req, res) {
   try {
+    if (req.user.role !== "admin") {
+      throw new ServiceError(403, "Hanya admin yang dapat meminta revisi.");
+    }
+    const body = req.body || {};
     validateSessionId(req.params.sessionId);
-    const reviewNotes = parseText(
-      req.body.notes,
+    const staffId = body.staffId;
+    const itemIds = body.itemIds;
+    if (
+      !isUuid(staffId) ||
+      !Array.isArray(itemIds) ||
+      itemIds.length === 0 ||
+      itemIds.some((itemId) => !isUuid(itemId)) ||
+      new Set(itemIds).size !== itemIds.length
+    ) {
+      throw new ServiceError(
+        400,
+        "Pilih petugas dan minimal satu barang yang perlu direvisi.",
+      );
+    }
+    const revisionNotes = parseText(
+      body.notes,
       MAX_NOTES_LENGTH,
-      "Catatan revisi",
+      "Alasan revisi",
     );
-    if (!reviewNotes) {
-      throw new ServiceError(400, "Catatan revisi wajib diisi.");
+    if (!revisionNotes) {
+      throw new ServiceError(400, "Alasan revisi wajib diisi.");
     }
 
     const session = await sequelize.transaction(async (transaction) => {
@@ -1338,25 +1478,99 @@ async function requestRevision(req, res) {
         );
       }
       const revisionRequestedAt = new Date();
+      const staffMember = await User.findOne({
+        where: { id: staffId, role: "staff", isActive: true },
+        attributes: ["id", "name"],
+        transaction,
+      });
+      if (!staffMember) {
+        throw new ServiceError(
+          400,
+          "Petugas revisi harus merupakan staff aktif.",
+        );
+      }
+      const participant = await StockOpnameParticipant.findOne({
+        where: {
+          sessionId: current.id,
+          userId: staffId,
+          status: { [Op.in]: PARTICIPANT_STATUSES },
+        },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!participant) {
+        throw new ServiceError(
+          400,
+          "Staff tersebut bukan peserta sesi Stock Opname ini.",
+        );
+      }
+      const revisionItems = await StockOpnameItem.findAll({
+        where: {
+          sessionId: current.id,
+          itemId: { [Op.in]: itemIds },
+          assignedUserId: staffId,
+        },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (revisionItems.length !== itemIds.length) {
+        throw new ServiceError(
+          400,
+          "Barang revisi harus ditugaskan kepada staff yang dipilih.",
+        );
+      }
+      if (revisionItems.some((item) => !isSavedCount(item))) {
+        throw new ServiceError(
+          409,
+          "Hasil barang yang diminta untuk revisi belum tersimpan dengan lengkap.",
+        );
+      }
       const previousData = {
         status: current.status,
         reviewNotes: current.reviewNotes,
       };
-      await StockOpnameItem.update(
-        { countStatus: "pending" },
-        { where: { sessionId: current.id }, transaction },
-      );
-      await StockOpnameParticipant.update(
-        { status: "active", completedAt: null },
-        {
-          where: { sessionId: current.id, status: { [Op.ne]: "removed" } },
+      for (const sessionItem of revisionItems) {
+        const previousItemData = {
+          taskStatus: sessionItem.taskStatus,
+          revisionNotes: sessionItem.revisionNotes,
+          physicalStock: sessionItem.physicalStock,
+          difference: sessionItem.difference,
+        };
+        await sessionItem.update(
+          {
+            taskStatus: "revision_required",
+            revisionNotes,
+            revisionRequestedBy: req.user.id,
+            revisionRequestedAt,
+            revisionCompletedAt: null,
+          },
+          { transaction },
+        );
+        await recordAuditEvent({
+          sessionId: current.id,
+          stockOpnameItemId: sessionItem.id,
+          itemId: sessionItem.itemId,
+          actorUserId: req.user.id,
+          eventType: "revision_requested",
+          previousData: previousItemData,
+          newData: {
+            taskStatus: "revision_required",
+            targetStaffId: staffMember.id,
+            targetStaffName: staffMember.name,
+            revisionNotes,
+            requestedAt: revisionRequestedAt,
+          },
           transaction,
-        },
+        });
+      }
+      await participant.update(
+        { status: "revision_required", completedAt: null },
+        { transaction },
       );
       await current.update(
         {
           status: "revision_required",
-          reviewNotes,
+          reviewNotes: revisionNotes,
           reviewedBy: req.user.id,
           reviewedAt: revisionRequestedAt,
         },
@@ -1369,7 +1583,10 @@ async function requestRevision(req, res) {
         previousData,
         newData: {
           status: "revision_required",
-          reviewNotes,
+          targetStaffId: staffMember.id,
+          targetStaffName: staffMember.name,
+          itemIds,
+          reviewNotes: revisionNotes,
           requestedAt: revisionRequestedAt,
         },
         transaction,
@@ -1388,6 +1605,9 @@ async function requestRevision(req, res) {
 
 async function finalizeSession(req, res) {
   try {
+    if (req.user.role !== "admin") {
+      throw new ServiceError(403, "Hanya admin yang dapat memfinalisasi sesi.");
+    }
     validateSessionId(req.params.sessionId);
     const result = await sequelize.transaction(async (transaction) => {
       const session = await StockOpnameSession.findByPk(req.params.sessionId, {
@@ -1418,7 +1638,12 @@ async function finalizeSession(req, res) {
       });
       if (
         sessionItems.length === 0 ||
-        sessionItems.some((sessionItem) => !isCompleteCount(sessionItem))
+        sessionItems.some(
+          (sessionItem) =>
+            !isCompleteCount(sessionItem) ||
+            !["saved", "revised"].includes(sessionItem.taskStatus) ||
+            sessionItem.taskStatus === "revision_required",
+        )
       ) {
         throw new ServiceError(
           409,

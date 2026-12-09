@@ -73,6 +73,30 @@ const StockOpnameItem = sequelize.define(
         isIn: [["pending", "counted"]],
       },
     },
+    taskStatus: {
+      type: DataTypes.STRING(24),
+      allowNull: false,
+      defaultValue: "pending",
+      validate: {
+        isIn: [["pending", "saved", "revision_required", "revised"]],
+      },
+    },
+    revisionNotes: {
+      type: DataTypes.TEXT,
+      allowNull: true,
+    },
+    revisionRequestedBy: {
+      type: DataTypes.UUID,
+      allowNull: true,
+    },
+    revisionRequestedAt: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+    revisionCompletedAt: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
   },
   {
     tableName: "stock_opname_items",

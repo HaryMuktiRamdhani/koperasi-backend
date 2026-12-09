@@ -27,7 +27,7 @@ const StockOpnameParticipant = sequelize.define(
       allowNull: false,
       defaultValue: "active",
       validate: {
-        isIn: [["active", "completed", "removed"]],
+        isIn: [["active", "completed", "revision_required", "revised", "removed"]],
       },
     },
     completedAt: {
